@@ -464,6 +464,53 @@ func extractSQSTriggers(lambdaConfig map[string]interface{}, lambdaName string) 
 	return triggers
 }
 
+// existingSQSTriggerFromMapping reads the settings Belt manages off an SQS event
+// source mapping. AWS omits ScalingConfig, MaximumBatchingWindowInSeconds and
+// FunctionResponseTypes when they were never set, so each is optional.
+func existingSQSTriggerFromMapping(mapping lambdatypes.EventSourceMappingConfiguration) ExistingSQSTrigger {
+	// Extract batch size (default to 10 if not set)
+	batchSize := int32(10)
+	if mapping.BatchSize != nil {
+		batchSize = *mapping.BatchSize
+	}
+
+	// Extract enabled state (default to true if not set)
+	enabled := true
+	if mapping.State != nil {
+		// State can be: Creating, Enabling, Enabled, Disabling, Disabled, Updating, Deleting
+		// Consider "Enabled" and "Enabling" as enabled, others as disabled
+		enabled = *mapping.State == "Enabled" || *mapping.State == "Enabling"
+	}
+
+	maximumBatchingWindow := int32(0)
+	if mapping.MaximumBatchingWindowInSeconds != nil {
+		maximumBatchingWindow = *mapping.MaximumBatchingWindowInSeconds
+	}
+
+	maximumConcurrency := int32(0)
+	if mapping.ScalingConfig != nil && mapping.ScalingConfig.MaximumConcurrency != nil {
+		maximumConcurrency = *mapping.ScalingConfig.MaximumConcurrency
+	}
+
+	reportBatchItemFailures := false
+	for _, responseType := range mapping.FunctionResponseTypes {
+		if responseType == lambdatypes.FunctionResponseTypeReportBatchItemFailures {
+			reportBatchItemFailures = true
+			break
+		}
+	}
+
+	return ExistingSQSTrigger{
+		QueueArn:                       *mapping.EventSourceArn,
+		UUID:                           aws.ToString(mapping.UUID),
+		BatchSize:                      batchSize,
+		MaximumBatchingWindowInSeconds: maximumBatchingWindow,
+		MaximumConcurrency:             maximumConcurrency,
+		ReportBatchItemFailures:        reportBatchItemFailures,
+		Enabled:                        enabled,
+	}
+}
+
 func extractOptionalInt32(values map[string]interface{}, key string) int32 {
 	value, exists := values[key]
 	if !exists {
@@ -517,49 +564,7 @@ func (tm *TriggerManager) getExistingSQSTriggers(ctx context.Context, functionNa
 				continue
 			}
 
-			// Extract batch size (default to 10 if not set)
-			batchSize := int32(10)
-			if mapping.BatchSize != nil {
-				batchSize = *mapping.BatchSize
-			}
-
-			// Extract enabled state (default to true if not set)
-			enabled := true
-			if mapping.State != nil {
-				// State can be: Creating, Enabling, Enabled, Disabling, Disabled, Updating, Deleting
-				// Consider "Enabled" and "Enabling" as enabled, others as disabled
-				enabled = *mapping.State == "Enabled" || *mapping.State == "Enabling"
-			}
-
-			maximumBatchingWindow := int32(0)
-			if mapping.MaximumBatchingWindowInSeconds != nil {
-				maximumBatchingWindow = *mapping.MaximumBatchingWindowInSeconds
-			}
-
-			maximumConcurrency := int32(0)
-			if mapping.ScalingConfig.MaximumConcurrency != nil {
-				maximumConcurrency = *mapping.ScalingConfig.MaximumConcurrency
-			}
-
-			reportBatchItemFailures := false
-			for _, responseType := range mapping.FunctionResponseTypes {
-				if responseType == lambdatypes.FunctionResponseTypeReportBatchItemFailures {
-					reportBatchItemFailures = true
-					break
-				}
-			}
-
-			trigger := ExistingSQSTrigger{
-				QueueArn:                       *mapping.EventSourceArn,
-				UUID:                           aws.ToString(mapping.UUID),
-				BatchSize:                      batchSize,
-				MaximumBatchingWindowInSeconds: maximumBatchingWindow,
-				MaximumConcurrency:             maximumConcurrency,
-				ReportBatchItemFailures:        reportBatchItemFailures,
-				Enabled:                        enabled,
-			}
-
-			existingTriggers = append(existingTriggers, trigger)
+			existingTriggers = append(existingTriggers, existingSQSTriggerFromMapping(mapping))
 		}
 
 		// Check if there are more results
