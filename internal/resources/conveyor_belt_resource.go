@@ -30,10 +30,10 @@ import (
 
 // Ensure the implementation satisfies the expected interfaces.
 var (
-	_ resource.Resource                   = &dispatcherResource{}
-	_ resource.ResourceWithConfigure      = &dispatcherResource{}
-	_ resource.ResourceWithImportState    = &dispatcherResource{}
-	_ resource.ResourceWithModifyPlan     = &dispatcherResource{}
+	_ resource.Resource                = &dispatcherResource{}
+	_ resource.ResourceWithConfigure   = &dispatcherResource{}
+	_ resource.ResourceWithImportState = &dispatcherResource{}
+	_ resource.ResourceWithModifyPlan  = &dispatcherResource{}
 )
 
 // NewDispatcherResource is a helper function to simplify the provider implementation.
@@ -75,11 +75,13 @@ type DispatcherResourceModel struct {
 	FriendlyErrors       types.Bool   `tfsdk:"friendly_errors"`
 	SchemaSource         types.String `tfsdk:"schema_source"`
 	SuppressTableEnvVars types.Bool   `tfsdk:"suppress_table_env_vars"`
+	Throttle             types.Object `tfsdk:"throttle"`
+	WafWebAclArn         types.String `tfsdk:"waf_web_acl_arn"`
 
 	// Lambda configuration overrides
 	LambdaConfig    types.Dynamic `tfsdk:"lambda_config"`
 	LambdaConfigDir types.String  `tfsdk:"lambda_config_dir"`
-	LambdaEnvRefs   types.Map    `tfsdk:"lambda_env_refs"`
+	LambdaEnvRefs   types.Map     `tfsdk:"lambda_env_refs"`
 
 	// Alarm configuration
 	AlarmConfig types.Object `tfsdk:"alarm_config"`
@@ -201,6 +203,28 @@ func (r *dispatcherResource) Schema(_ context.Context, _ resource.SchemaRequest,
 					"Use this when your Lambda code derives table names from APP_NAME and ENVIRONMENT instead. Default: false.",
 				Optional: true,
 			},
+			"throttle": schema.SingleNestedAttribute{
+				Description: "Stage-level default throttle applied to every gateway (API Gateway '*/*' method settings): " +
+					"rate = steady-state requests per second, burst = token bucket size. Without it a public route runs at " +
+					"the account default (10,000 rps / 5,000 burst). Per-route limits come from `throttle: { rate:, burst: }` " +
+					"in config/lambda/<fn>.yml (all routes served by that Lambda) or on a route in routes.rb (wins over the Lambda's).",
+				Optional: true,
+				Attributes: map[string]schema.Attribute{
+					"rate": schema.Float64Attribute{
+						Description: "Steady-state requests per second (may be fractional, e.g. 0.5)",
+						Required:    true,
+					},
+					"burst": schema.Int64Attribute{
+						Description: "Maximum burst of concurrent requests the token bucket absorbs",
+						Required:    true,
+					},
+				},
+			},
+			"waf_web_acl_arn": schema.StringAttribute{
+				Description: "ARN of a REGIONAL WAFv2 web ACL to associate with every gateway stage. " +
+					"Removing the attribute detaches the ACL the provider attached; an ACL attached by other means is left alone.",
+				Optional: true,
+			},
 			"schema_source": schema.StringAttribute{
 				Description: "Path to contracts file (contracts.rb, contracts.tf.rb, or schema.tf.rb) defining API Gateway request/response models. " +
 					"When provided, Dispatcher creates API Gateway Models and Request Validators " +
@@ -210,13 +234,14 @@ func (r *dispatcherResource) Schema(_ context.Context, _ resource.SchemaRequest,
 			},
 			"lambda_config": schema.DynamicAttribute{
 				Description: "Per-lambda Lambda configuration overrides. Keys are lambda names (or 'shared' for all). " +
-					"Values can include: env_vars, timeout, memory_size, dynamodb_tables, s3_buckets, ses_emails, sns_triggers, sqs_triggers",
+					"Values can include: env_vars, timeout, memory_size, reserved_concurrency, ephemeral_storage, throttle, " +
+					"dynamodb_tables, s3_buckets, ses_emails, sns_triggers, sqs_triggers, iam_policy_arns",
 				Optional: true,
 			},
 			"lambda_config_dir": schema.StringAttribute{
 				Description: "Path to a directory containing per-lambda YAML config files (database.yml style). " +
-					"Each file is named <lambda>.yml and defines timeout, memory_size, env_vars, env_keys, " +
-					"and resource access per environment. Values from lambda_config (Terraform) override YAML values.",
+					"Each file is named <lambda>.yml and defines timeout, memory_size, reserved_concurrency, ephemeral_storage, " +
+					"throttle, env_vars, env_keys, and resource access per environment. Values from lambda_config (Terraform) override YAML values.",
 				Optional: true,
 			},
 			"lambda_env_refs": schema.MapAttribute{
@@ -520,6 +545,10 @@ func (r *dispatcherResource) ModifyPlan(ctx context.Context, req resource.Modify
 		tflog.Error(ctx, "[CONVEYOR-BELT_PLAN] Failed to parse routes", map[string]interface{}{
 			"error": err.Error(),
 		})
+		// Leaving the hashes at their prior-state values (UseStateForUnknown)
+		// would promise apply they won't change; defer them instead.
+		markDerivedHashesUnknown(&plan)
+		resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
 		return
 	}
 
@@ -535,9 +564,33 @@ func (r *dispatcherResource) ModifyPlan(ctx context.Context, req resource.Modify
 		tflog.Error(ctx, "[CONVEYOR-BELT_PLAN] Failed to build config from model", map[string]interface{}{
 			"error": buildErr.Error(),
 		})
+		markDerivedHashesUnknown(&plan)
+		resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
 		return
 	}
+
+	// Terraform re-runs ModifyPlan during apply once values from resources
+	// created earlier in that apply are known, and every value we planned as
+	// known must come out identical. Whole-attribute IsUnknown checks miss a
+	// known map/list/object holding an unknown element (lambda_env_refs =
+	// { kms_arn = aws_kms_key.new.arn }, an alarm sns_topic_arn, a Cognito
+	// pool ARN): it reads as "" now and as the real ARN at apply, so every
+	// hash moves (Fizzy #1878). If any configured value is still unknown,
+	// defer all config-derived hashes to apply.
+	configFullyKnown := req.Config.Raw.IsFullyKnown()
+	if !configFullyKnown {
+		tflog.Info(ctx, "[CONVEYOR-BELT_PLAN] Config contains unknown values — deferring derived hashes to apply")
+	}
 	lambdaConfig := planConfig.LambdaConfig
+
+	// Reject malformed reserved_concurrency / ephemeral_storage / throttle values
+	// now rather than dropping them silently at apply time (Fizzy #1756).
+	for _, verr := range validateLambdaSettings(lambdaConfig) {
+		resp.Diagnostics.AddError("Invalid Lambda configuration", verr.Error())
+	}
+	if resp.Diagnostics.HasError() {
+		return
+	}
 
 	// Extract tables from plan for hash calculation
 	var readOnlyTables, readWriteTables []string
@@ -630,12 +683,14 @@ func (r *dispatcherResource) ModifyPlan(ctx context.Context, req resource.Modify
 		postImportState = true
 	}
 
-	// Calculate new gateway hashes to determine which gateways will be updated
-	var planFrontendUrls []string
-	if !plan.FrontendUrls.IsNull() && !plan.FrontendUrls.IsUnknown() {
-		plan.FrontendUrls.ElementsAs(ctx, &planFrontendUrls, false)
+	// Calculate new gateway hashes to determine which gateways will be updated.
+	// waf_web_acl_arn and throttle may reference resources being created in the
+	// same apply; when unknown, gateway hashes are deferred to apply.
+	newGatewayHashes, _ := calculateAllGatewayHashes(routes, gatewayHashInputsFromConfig(planConfig))
+	gatewayInputsUnknown := !configFullyKnown || plan.WafWebAclArn.IsUnknown() || plan.Throttle.IsUnknown()
+	if gatewayInputsUnknown {
+		tflog.Info(ctx, "[CONVEYOR-BELT_PLAN] waf_web_acl_arn/throttle unknown — gateway hashes deferred to apply")
 	}
-	newGatewayHashes, _ := calculateAllGatewayHashes(routes, planFrontendUrls)
 
 	// Check for new or removed lambdas
 	newLambdaSet := make(map[string]bool)
@@ -736,7 +791,7 @@ func (r *dispatcherResource) ModifyPlan(ctx context.Context, req resource.Modify
 	for _, g := range gatewaysToUpdate {
 		oldGatewayRoutes := filterRoutesByGatewayFromState(ctx, &state, g)
 		newGatewayRoutes := filterRoutesByGateway(routes, g)
-		
+
 		added, removed := diffRoutes(oldGatewayRoutes, newGatewayRoutes)
 		if len(added) > 0 || len(removed) > 0 {
 			// Gateway header with counts
@@ -748,7 +803,7 @@ func (r *dispatcherResource) ModifyPlan(ctx context.Context, req resource.Modify
 				counts = append(counts, fmt.Sprintf("-%d routes", len(removed)))
 			}
 			routeChangeSummary = append(routeChangeSummary, fmt.Sprintf("Gateway '%s': %s", g, strings.Join(counts, ", ")))
-			
+
 			// Each added route on its own line
 			for _, r := range added {
 				routeChangeSummary = append(routeChangeSummary, fmt.Sprintf("  + %s %s", r.Verb, r.Path))
@@ -780,7 +835,7 @@ func (r *dispatcherResource) ModifyPlan(ctx context.Context, req resource.Modify
 	// Add a warning to show the user what will change
 	if routesChanged || lambdaStructureChanged || gatewayStructureChanged || len(gatewaysToUpdate) > 0 {
 		var changeMessages []string
-		
+
 		if len(lambdasAdded) > 0 {
 			changeMessages = append(changeMessages, fmt.Sprintf("Lambdas to CREATE: [%s]", strings.Join(lambdasAdded, ", ")))
 		}
@@ -799,7 +854,7 @@ func (r *dispatcherResource) ModifyPlan(ctx context.Context, req resource.Modify
 		for _, summary := range routeChangeSummary {
 			changeMessages = append(changeMessages, summary)
 		}
-		
+
 		if len(changeMessages) > 0 {
 			resp.Diagnostics.AddWarning(
 				"Dispatcher Resource Changes Detected",
@@ -827,7 +882,7 @@ func (r *dispatcherResource) ModifyPlan(ctx context.Context, req resource.Modify
 
 	// Get layer ARNs for hash calculation
 	var layerArns []string
-	hashInputsUnknown := postImportState
+	hashInputsUnknown := postImportState || !configFullyKnown
 	if plan.LambdaLayerArns.IsUnknown() {
 		hashInputsUnknown = true
 		tflog.Info(ctx, "[CONVEYOR-BELT_PLAN] LambdaLayerArns is unknown — hash inputs incomplete")
@@ -888,30 +943,36 @@ func (r *dispatcherResource) ModifyPlan(ctx context.Context, req resource.Modify
 		plan.RoutesHash = types.StringUnknown()
 		plan.RoutesJson = types.StringUnknown()
 
-		// Source hashes don't depend on IAM/layer/alarm config, so compute them if possible —
-		// UNLESS PATH gems exist in the lockfile. Path gem directories are external worktrees
-		// that can be modified between plan invocations, causing inconsistent hashes.
-		if hasPathGemsInProject(lambdaSourceDir) {
-			tflog.Info(ctx, "[CONVEYOR-BELT_PLAN] PATH gems detected — marking source hashes as unknown (external worktree may change)")
+		// Source hashes don't depend on IAM/layer/alarm config, so compute them here.
+		// PATH gems (Gemfile.lock PATH remotes) are hashed like any other source — the
+		// walk ignores .git/tmp/log/etc and the remote's .gitignore, so the value is
+		// stable between plan and apply for a clean tree (Fizzy #1756).
+		newSrcHashes, srcErr := calculateAllLambdaSourceHashes(lambdas, lambdaSourceDir, sharedDirs, gemDirs...)
+		if srcErr != nil {
 			plan.LambdaSourceHashes = types.MapUnknown(types.StringType)
 		} else {
-			newSrcHashes, srcErr := calculateAllLambdaSourceHashes(lambdas, lambdaSourceDir, sharedDirs, gemDirs...)
-			if srcErr != nil {
-				plan.LambdaSourceHashes = types.MapUnknown(types.StringType)
-			} else {
-				shMap, d := types.MapValueFrom(ctx, types.StringType, newSrcHashes)
-				resp.Diagnostics.Append(d...)
-				plan.LambdaSourceHashes = shMap
-			}
+			shMap, d := types.MapValueFrom(ctx, types.StringType, newSrcHashes)
+			resp.Diagnostics.Append(d...)
+			plan.LambdaSourceHashes = shMap
 		}
 
 		// Gateway and model hashes don't depend on these inputs either
 		newGatewayHashesMap, gwErr := types.MapValueFrom(ctx, types.StringType, newGatewayHashes)
 		if gwErr.HasError() {
 			resp.Diagnostics.Append(gwErr...)
+		} else if gatewayInputsUnknown {
+			plan.GatewayHashes = types.MapUnknown(types.StringType)
 		} else {
 			plan.GatewayHashes = newGatewayHashesMap
 		}
+
+		// The apply-time re-plan runs the full change detection below, which can
+		// mark spec/model hashes and base path mappings unknown. A value planned
+		// as known here must not turn unknown then ("was known, but now
+		// unknown"), so defer them too. Update computes all three.
+		plan.OpenAPISpecHashes = types.MapUnknown(types.StringType)
+		plan.ModelHashes = types.MapUnknown(types.StringType)
+		plan.BasePathMappings = types.MapUnknown(types.StringType)
 
 		if lambdaStructureChanged {
 			plan.LambdaFunctions = types.MapUnknown(types.StringType)
@@ -956,6 +1017,8 @@ func (r *dispatcherResource) ModifyPlan(ctx context.Context, req resource.Modify
 		newGatewayHashesMap, gwErr := types.MapValueFrom(ctx, types.StringType, newGatewayHashes)
 		if gwErr.HasError() {
 			resp.Diagnostics.Append(gwErr...)
+		} else if gatewayInputsUnknown {
+			plan.GatewayHashes = types.MapUnknown(types.StringType)
 		} else {
 			plan.GatewayHashes = newGatewayHashesMap
 		}
@@ -983,21 +1046,13 @@ func (r *dispatcherResource) ModifyPlan(ctx context.Context, req resource.Modify
 		}
 
 		// Source hashes (routes don't affect source hashes, but structure changes do)
-		// When PATH gems exist, source hashes are unstable (external worktrees can change
-		// between plan invocations) — mark as unknown to avoid inconsistent plan errors.
-		if hasPathGemsInProject(lambdaSourceDir) {
+		newSrcHashes, srcErr := calculateAllLambdaSourceHashes(lambdas, lambdaSourceDir, sharedDirs, gemDirs...)
+		if srcErr != nil {
 			plan.LambdaSourceHashes = types.MapUnknown(types.StringType)
-			plan.LambdaHashes = types.MapUnknown(types.StringType)
-			tflog.Info(ctx, "[CONVEYOR-BELT_PLAN] PATH gems detected — marking source/lambda hashes as unknown")
 		} else {
-			newSrcHashes, srcErr := calculateAllLambdaSourceHashes(lambdas, lambdaSourceDir, sharedDirs, gemDirs...)
-			if srcErr != nil {
-				plan.LambdaSourceHashes = types.MapUnknown(types.StringType)
-			} else {
-				shMap, d := types.MapValueFrom(ctx, types.StringType, newSrcHashes)
-				resp.Diagnostics.Append(d...)
-				plan.LambdaSourceHashes = shMap
-			}
+			shMap, d := types.MapValueFrom(ctx, types.StringType, newSrcHashes)
+			resp.Diagnostics.Append(d...)
+			plan.LambdaSourceHashes = shMap
 		}
 
 		// Model hashes — compute per-gateway
@@ -1065,7 +1120,7 @@ func (r *dispatcherResource) ModifyPlan(ctx context.Context, req resource.Modify
 
 	// Check which lambdas have hash changes and collect them for reporting
 	var lambdasToUpdate []string
-	
+
 	// Pre-filter routes by lambda for consistent hash computation
 	routeLambdaGroups := utils.GroupByLambda(routes)
 
@@ -1100,15 +1155,15 @@ func (r *dispatcherResource) ModifyPlan(ctx context.Context, req resource.Modify
 		tflog.Info(ctx, "[CONVEYOR-BELT_PLAN] Lambda changes detected", map[string]interface{}{
 			"lambdas_to_update": lambdasToUpdate,
 		})
-		
+
 		// Report which lambdas will be updated in the plan output
 		resp.Diagnostics.AddWarning(
 			"Lambda Changes Detected",
-			fmt.Sprintf("Lambdas to UPDATE: [%s]\n\nNote: Changes to shared directories (%s) affect all Lambdas.", 
+			fmt.Sprintf("Lambdas to UPDATE: [%s]\n\nNote: Changes to shared directories (%s) affect all Lambdas.",
 				strings.Join(lambdasToUpdate, ", "),
 				strings.Join(sharedDirs, ", ")),
 		)
-		
+
 		// Compute actual new hashes instead of marking unknown
 		newAllLambdaHashes, err := calculateAllLambdaHashes(lambdas, routes, lambdaConfig, lambdaSourceDir, sharedDirs, layerArns, alarmConfig, readOnlyTables, readWriteTables, sharedIamPolicyArns)
 		if err != nil {
@@ -1116,24 +1171,17 @@ func (r *dispatcherResource) ModifyPlan(ctx context.Context, req resource.Modify
 			plan.LambdaSourceHashes = types.MapUnknown(types.StringType)
 			plan.LambdaConfigHashes = types.MapUnknown(types.StringType)
 		} else {
-			// When PATH gems exist, source hashes are unstable — mark as unknown
-			if hasPathGemsInProject(lambdaSourceDir) {
-				plan.LambdaHashes = types.MapUnknown(types.StringType)
-				plan.LambdaSourceHashes = types.MapUnknown(types.StringType)
-				tflog.Info(ctx, "[CONVEYOR-BELT_PLAN] PATH gems detected — marking source/lambda hashes as unknown")
-			} else {
-				lhMap, d := types.MapValueFrom(ctx, types.StringType, newAllLambdaHashes)
-				resp.Diagnostics.Append(d...)
-				plan.LambdaHashes = lhMap
+			lhMap, d := types.MapValueFrom(ctx, types.StringType, newAllLambdaHashes)
+			resp.Diagnostics.Append(d...)
+			plan.LambdaHashes = lhMap
 
-				newSrcHashes, _ := calculateAllLambdaSourceHashes(lambdas, lambdaSourceDir, sharedDirs, gemDirs...)
-				if newSrcHashes != nil {
-					shMap, d := types.MapValueFrom(ctx, types.StringType, newSrcHashes)
-					resp.Diagnostics.Append(d...)
-					plan.LambdaSourceHashes = shMap
-				} else {
-					plan.LambdaSourceHashes = types.MapUnknown(types.StringType)
-				}
+			newSrcHashes, _ := calculateAllLambdaSourceHashes(lambdas, lambdaSourceDir, sharedDirs, gemDirs...)
+			if newSrcHashes != nil {
+				shMap, d := types.MapValueFrom(ctx, types.StringType, newSrcHashes)
+				resp.Diagnostics.Append(d...)
+				plan.LambdaSourceHashes = shMap
+			} else {
+				plan.LambdaSourceHashes = types.MapUnknown(types.StringType)
 			}
 
 			newCfgHashes, _ := calculateAllLambdaConfigHashes(lambdas, routes, lambdaConfig, layerArns, alarmConfig, readOnlyTables, readWriteTables, sharedIamPolicyArns)
@@ -1218,8 +1266,10 @@ func (r *dispatcherResource) ModifyPlan(ctx context.Context, req resource.Modify
 				currentMappings = make(map[string]string)
 				state.BasePathMappings.ElementsAs(ctx, &currentMappings, false)
 			}
-			
-			missingMappings := false
+
+			// A new domain has none of the old domain's mappings, so the apply
+			// syncs them and the result can't be known at plan time.
+			missingMappings := state.CustomDomainName.IsNull() || state.CustomDomainName.ValueString() != customDomainName
 			for _, g := range gateways {
 				if _, exists := currentMappings[g]; !exists {
 					missingMappings = true
@@ -1229,7 +1279,7 @@ func (r *dispatcherResource) ModifyPlan(ctx context.Context, req resource.Modify
 					break
 				}
 			}
-			
+
 			if missingMappings {
 				tflog.Info(ctx, "[CONVEYOR-BELT_PLAN] Marking base_path_mappings as unknown due to missing mappings")
 				plan.BasePathMappings = types.MapUnknown(types.StringType)
@@ -1241,6 +1291,22 @@ func (r *dispatcherResource) ModifyPlan(ctx context.Context, req resource.Modify
 	// Generate OpenAPI specs as a read-only side effect during plan.
 	// This lets agents and tools inspect the specs without running a full deploy.
 	r.generateSpecsDuringPlan(ctx, &plan, &state, routes, models)
+}
+
+// markDerivedHashesUnknown defers every hash ModifyPlan derives from the
+// routes file, lambda config and source tree to apply. Used when ModifyPlan
+// cannot compute them: the attributes carry UseStateForUnknown, so leaving
+// them alone would plan the prior state's values, and the apply-time re-plan
+// would then fail with "Provider produced inconsistent final plan".
+func markDerivedHashesUnknown(plan *DispatcherResourceModel) {
+	plan.RoutesHash = types.StringUnknown()
+	plan.RoutesJson = types.StringUnknown()
+	plan.LambdaHashes = types.MapUnknown(types.StringType)
+	plan.LambdaSourceHashes = types.MapUnknown(types.StringType)
+	plan.LambdaConfigHashes = types.MapUnknown(types.StringType)
+	plan.GatewayHashes = types.MapUnknown(types.StringType)
+	plan.ModelHashes = types.MapUnknown(types.StringType)
+	plan.OpenAPISpecHashes = types.MapUnknown(types.StringType)
 }
 
 // initializeManagers initializes AWS clients and managers for the resource
@@ -1297,6 +1363,24 @@ func (r *dispatcherResource) buildConfigFromModel(ctx context.Context, model *Di
 			return nil, fmt.Errorf("failed to extract frontend_urls")
 		}
 		config.FrontendUrls = frontendUrls
+	}
+
+	// Stage-level throttle + WAF association (Fizzy #1756)
+	if !model.Throttle.IsNull() && !model.Throttle.IsUnknown() {
+		attrs := model.Throttle.Attributes()
+		t := &ThrottleSettings{}
+		if v, ok := attrs["rate"].(types.Float64); ok && !v.IsNull() && !v.IsUnknown() {
+			t.Rate = v.ValueFloat64()
+		}
+		if v, ok := attrs["burst"].(types.Int64); ok && !v.IsNull() && !v.IsUnknown() {
+			t.Burst = v.ValueInt64()
+		}
+		if t.Rate > 0 || t.Burst > 0 {
+			config.StageThrottle = t
+		}
+	}
+	if !model.WafWebAclArn.IsNull() && !model.WafWebAclArn.IsUnknown() {
+		config.WafWebAclArn = model.WafWebAclArn.ValueString()
 	}
 
 	// Extract Cognito User Pool ARNs
@@ -1379,12 +1463,16 @@ func (r *dispatcherResource) buildConfigFromModel(ctx context.Context, model *Di
 	if !model.LambdaConfigDir.IsNull() && !model.LambdaConfigDir.IsUnknown() {
 		configDir := model.LambdaConfigDir.ValueString()
 
-		// Extract lambda_env_refs for ref() resolution
+		// Extract lambda_env_refs for ref() resolution. At plan time some values
+		// may be unknown (a resource created in the same apply); those are left
+		// out and resolve to "" here. ModifyPlan marks the hashes unknown in that
+		// case, so the placeholder never reaches state.
 		envRefs := make(map[string]string)
 		if !model.LambdaEnvRefs.IsNull() && !model.LambdaEnvRefs.IsUnknown() {
-			diags := model.LambdaEnvRefs.ElementsAs(ctx, &envRefs, false)
-			if diags.HasError() {
-				return nil, fmt.Errorf("failed to extract lambda_env_refs")
+			for k, v := range model.LambdaEnvRefs.Elements() {
+				if s, ok := v.(types.String); ok && !s.IsNull() && !s.IsUnknown() {
+					envRefs[k] = s.ValueString()
+				}
 			}
 		}
 
@@ -1427,7 +1515,6 @@ func (r *dispatcherResource) buildConfigFromModel(ctx context.Context, model *Di
 
 	return config, nil
 }
-
 
 // parseRoutes executes belt routes and returns parsed routes
 func (r *dispatcherResource) parseRoutes(ctx context.Context, source string) ([]utils.Route, error) {
@@ -1499,7 +1586,7 @@ func (r *dispatcherResource) extractAlarmConfig(ctx context.Context, model *Disp
 		InvocationsPeriod:            300,
 		InvocationsEvaluationPeriods: 1,
 		InvocationsStatistic:         "Sum",
-		LambdaOverrides:             make(map[string]*LambdaAlarmConfig),
+		LambdaOverrides:              make(map[string]*LambdaAlarmConfig),
 	}
 
 	if v, ok := attrs["enabled"].(types.Bool); ok && !v.IsNull() && !v.IsUnknown() {
@@ -1834,15 +1921,12 @@ func (r *dispatcherResource) Create(ctx context.Context, req resource.CreateRequ
 		"model_count": len(models),
 	})
 
-	// Step 2: Extract lambda_config
-	lambdaConfig, err := r.extractLambdaConfig(ctx, &plan)
-	if err != nil {
-		resp.Diagnostics.AddError(
-			"Failed to extract lambda_config",
-			err.Error(),
-		)
-		return
-	}
+	// Step 2: Use the fully merged lambda_config from buildConfigFromModel —
+	// config/lambda/*.yml (lambda_config_dir) + TF lambda_config overrides, the
+	// same config Update and ModifyPlan use. Reading only the TF map here created
+	// a fresh environment's Lambdas without their YAML env_vars, iam_policy_arns
+	// and triggers until a second apply (Fizzy #1734).
+	lambdaConfig := config.LambdaConfig
 
 	// Step 3: Extract unique lambdas and gateways (including from source directory)
 	lambdas, gateways := r.extractResourcesWithSourceDir(routes, lambdaConfig, config.LambdaSourceDir)
@@ -1997,7 +2081,7 @@ func (r *dispatcherResource) Create(ctx context.Context, req resource.CreateRequ
 	// Step 7: Calculate hashes for change detection
 	routesHash, _ := calculateConfigHash(routes, models, lambdaConfig, config.ReadOnlyTables, config.ReadWriteTables)
 	lambdaHashes := r.calculateLambdaHashes(ctx, lambdas, routes, lambdaConfig, config)
-	gatewayHashes, _ := calculateAllGatewayHashes(routes, config.FrontendUrls)
+	gatewayHashes, _ := calculateAllGatewayHashes(routes, gatewayHashInputsFromConfig(config))
 
 	// Calculate model hashes per gateway
 	modelHashesMap := make(map[string]string)
@@ -2012,7 +2096,6 @@ func (r *dispatcherResource) Create(ctx context.Context, req resource.CreateRequ
 	// This generates specs and stores hashes for future comparison, but does NOT
 	// change deployment behavior. The imperative path above is still the active deployer.
 	openAPISpecHashes := r.generateOpenAPISpecsSideEffect(ctx, routes, lambdaARNs, models, config)
-
 
 	// Step 8: Populate computed outputs
 	plan.ID = types.StringValue(fmt.Sprintf("%s-%s", config.AppName, config.Environment))
@@ -2090,9 +2173,9 @@ func (r *dispatcherResource) Create(ctx context.Context, req resource.CreateRequ
 	}
 
 	utils.Info(ctx, "Successfully created dispatcher resource", map[string]interface{}{
-		"id":             plan.ID.ValueString(),
-		"lambda_count":   len(lambdaARNs),
-		"gateway_count":  len(gatewayIDs),
+		"id":            plan.ID.ValueString(),
+		"lambda_count":  len(lambdaARNs),
+		"gateway_count": len(gatewayIDs),
 	})
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
@@ -2140,7 +2223,6 @@ func (r *dispatcherResource) calculateSeparateLambdaHashes(ctx context.Context, 
 	}
 	return sourceHashes, configHashes
 }
-
 
 // Read reads the resource state from AWS.
 func (r *dispatcherResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -2198,15 +2280,9 @@ func (r *dispatcherResource) Read(ctx context.Context, req resource.ReadRequest,
 		return
 	}
 
-	// Extract lambda_config
-	lambdaConfig, err := r.extractLambdaConfig(ctx, &state)
-	if err != nil {
-		resp.Diagnostics.AddError(
-			"Failed to extract lambda_config",
-			err.Error(),
-		)
-		return
-	}
+	// Use the fully merged lambda_config (YAML + TF overrides) so env var and
+	// IAM drift checks compare against everything Update would deploy.
+	lambdaConfig := config.LambdaConfig
 
 	// Extract unique lambdas and gateways from routes (including from source directory)
 	lambdas, gateways := r.extractResourcesWithSourceDir(routes, lambdaConfig, config.LambdaSourceDir)
@@ -2223,7 +2299,7 @@ func (r *dispatcherResource) Read(ctx context.Context, req resource.ReadRequest,
 	if !state.LambdaFunctions.IsNull() && !state.LambdaFunctions.IsUnknown() {
 		state.LambdaFunctions.ElementsAs(ctx, &lambdaARNs, false)
 	}
-	
+
 	var missingLambdas []string
 	for _, result := range lambdaStateResults {
 		if result.Error != nil {
@@ -2288,7 +2364,68 @@ func (r *dispatcherResource) Read(ctx context.Context, req resource.ReadRequest,
 		}
 	}
 
-	if envVarDriftDetected {
+	// Detect runtime drift: if a deployed Lambda's runtime doesn't match the
+	// provider's ruby_version (e.g. ruby_version changed from "3.4" to "4.0"),
+	// clear its combined, source, AND config hashes in state. Plan then sees a
+	// change and Update performs a "both" update: the code is rebuilt with the
+	// matching build image (vendor/bundle/ruby/X.Y.0 must match the runtime ABI)
+	// and UpdateFunctionConfiguration sets the new Runtime. Ruby version is
+	// deliberately NOT part of the hashes so that upgrading the provider does
+	// not force a redeploy of every Lambda.
+	oldSourceHashes := make(map[string]string)
+	if !state.LambdaSourceHashes.IsNull() && !state.LambdaSourceHashes.IsUnknown() {
+		state.LambdaSourceHashes.ElementsAs(ctx, &oldSourceHashes, false)
+	}
+	expectedRuntime := config.GetLambdaRuntime()
+	runtimeDrifted := detectRuntimeDrift(lambdaStateResults, expectedRuntime)
+	if len(runtimeDrifted) > 0 {
+		actualRuntimes := make(map[string]string, len(lambdaStateResults))
+		for _, result := range lambdaStateResults {
+			actualRuntimes[result.Action] = result.Runtime
+		}
+		for _, action := range runtimeDrifted {
+			utils.Warn(ctx, "Lambda runtime drift detected — clearing source and config hashes to force rebuild and runtime update", map[string]interface{}{
+				"lambda":           action,
+				"actual_runtime":   actualRuntimes[action],
+				"expected_runtime": expectedRuntime,
+			})
+			delete(oldConfigHashes, action)
+			delete(oldSourceHashes, action)
+			delete(oldLambdaHashes, action)
+		}
+		utils.Info(ctx, "Runtime drift detected, Lambdas will be rebuilt and migrated on next apply", map[string]interface{}{
+			"expected_runtime": expectedRuntime,
+			"lambdas":          runtimeDrifted,
+		})
+		if len(oldSourceHashes) > 0 {
+			shMap, d := types.MapValueFrom(ctx, types.StringType, oldSourceHashes)
+			resp.Diagnostics.Append(d...)
+			state.LambdaSourceHashes = shMap
+		} else {
+			state.LambdaSourceHashes = types.MapNull(types.StringType)
+		}
+	}
+
+	// Detect IAM policy drift: a deployed Lambda's execution role may be missing
+	// one of its shared_iam_policy_arns or per-lambda iam_policy_arns (e.g. the
+	// function was created by a provider version that never attached them, or a
+	// policy was detached out of band). The Update() reconcile would re-attach
+	// them, but Terraform only calls Update when the plan has a diff, so with no
+	// config change the missing policies were invisible forever. Clear the
+	// lambda's config and combined hashes so Plan reports it under "Lambdas to
+	// UPDATE" and Update runs the IAM reconcile for it.
+	iamPolicyDrifted := parallelManager.DetectIamPolicyDrift(ctx, lambdaStateResults, lambdaConfig, r.iamManager)
+	if len(iamPolicyDrifted) > 0 {
+		for _, action := range iamPolicyDrifted {
+			delete(oldConfigHashes, action)
+			delete(oldLambdaHashes, action)
+		}
+		utils.Info(ctx, "IAM policy drift detected, Lambda roles will be reconciled on next apply", map[string]interface{}{
+			"lambdas": iamPolicyDrifted,
+		})
+	}
+
+	if envVarDriftDetected || len(runtimeDrifted) > 0 || len(iamPolicyDrifted) > 0 {
 		// Write updated hashes back to state
 		if len(oldConfigHashes) > 0 {
 			chMap, d := types.MapValueFrom(ctx, types.StringType, oldConfigHashes)
@@ -2319,7 +2456,7 @@ func (r *dispatcherResource) Read(ctx context.Context, req resource.ReadRequest,
 	if !state.ApiGatewayUrls.IsNull() && !state.ApiGatewayUrls.IsUnknown() {
 		state.ApiGatewayUrls.ElementsAs(ctx, &gatewayURLs, false)
 	}
-	
+
 	var missingGateways []string
 	for _, result := range gatewayStateResults {
 		if result.Error != nil {
@@ -2577,9 +2714,15 @@ func (r *dispatcherResource) Update(ctx context.Context, req resource.UpdateRequ
 		state.ModelHashes.ElementsAs(ctx, &oldModelHashes, false)
 	}
 
+	// Remember the WAF ACL from prior state so removing waf_web_acl_arn detaches
+	// the ACL we attached (and only that one).
+	if !state.WafWebAclArn.IsNull() && !state.WafWebAclArn.IsUnknown() {
+		config.PreviousWafWebAclArn = state.WafWebAclArn.ValueString()
+	}
+
 	// Calculate new hashes
 	newLambdaHashes := r.calculateLambdaHashes(ctx, newLambdas, routes, lambdaConfig, config)
-	newGatewayHashes, _ := calculateAllGatewayHashes(routes, config.FrontendUrls)
+	newGatewayHashes, _ := calculateAllGatewayHashes(routes, gatewayHashInputsFromConfig(config))
 
 	// Calculate new model hashes for change detection
 	newModelHashes := make(map[string]string)
@@ -2762,7 +2905,8 @@ func (r *dispatcherResource) Update(ctx context.Context, req resource.UpdateRequ
 	}
 
 	// Reconcile IAM policies for lambdas that were updated or have config changes.
-	// Newly created lambdas already had their IAM set up during CreateLambdasInParallel.
+	// Newly created lambdas already had their IAM (shared + per-lambda policies,
+	// DynamoDB/S3/SES/SQS inline policies) set up during CreateLambdasInParallel.
 	// The early detach pass above already handled removing stale shared policies.
 	// Runs in parallel to reduce wall-clock time.
 	{
@@ -2800,7 +2944,16 @@ func (r *dispatcherResource) Update(ctx context.Context, req resource.UpdateRequ
 			// Also reconcile lambdas with sqs_triggers that may be missing their
 			// SQS IAM policy (e.g., deployed before SQS policy support was added).
 			// PutRolePolicy is idempotent so this is safe to run on every apply.
+			// Event source mappings are reconciled separately below.
 			if len(extractSQSTriggers(lambdaConfig, lambdaName)) > 0 {
+				lambdasToReconcile = append(lambdasToReconcile, lambdaName)
+				continue
+			}
+			// Also reconcile lambdas that declare per-lambda iam_policy_arns. Lambdas
+			// created before the create path attached these never got them, and their
+			// config hash hasn't changed since, so this is the only way they catch up.
+			// AttachRolePolicy is idempotent so this is safe to run on every apply.
+			if len(extractPerLambdaIamPolicyArns(lambdaConfig, lambdaName)) > 0 {
 				lambdasToReconcile = append(lambdasToReconcile, lambdaName)
 			}
 		}
@@ -2828,9 +2981,12 @@ func (r *dispatcherResource) Update(ctx context.Context, req resource.UpdateRequ
 
 				roleName := fmt.Sprintf("%s-%s-%s-lambda-role", config.AppName, config.Environment, ln)
 				lambdaRoutes := filterRoutesByLambda(routes, ln)
+				perLambdaArns := extractPerLambdaIamPolicyArns(lambdaConfig, ln)
 
-				// Detach stale policies first to stay within the 10-policy-per-role AWS limit
-				if err := r.iamManager.ReconcileSharedIamPolicies(ctx, roleName); err != nil {
+				// Detach stale policies first to stay within the 10-policy-per-role AWS limit.
+				// This lambda's own iam_policy_arns are part of the desired set, so they
+				// are never detached here only to be re-attached below.
+				if err := r.iamManager.ReconcileIamPolicies(ctx, roleName, perLambdaArns); err != nil {
 					utils.Warn(ctx, "Failed to reconcile shared IAM policies before attach", map[string]interface{}{
 						"lambda": ln,
 						"error":  err.Error(),
@@ -2845,13 +3001,11 @@ func (r *dispatcherResource) Update(ctx context.Context, req resource.UpdateRequ
 				}
 
 				// Attach per-lambda IAM policies from lambda_config
-				if perLambdaArns := extractPerLambdaIamPolicyArns(lambdaConfig, ln); len(perLambdaArns) > 0 {
-					if err := r.iamManager.AttachPolicyArns(ctx, roleName, perLambdaArns); err != nil {
-						iamErrMu.Lock()
-						iamErrors = append(iamErrors, fmt.Sprintf("lambda %s per-lambda policy: %s", ln, err.Error()))
-						iamErrMu.Unlock()
-						return
-					}
+				if err := r.iamManager.AttachPerLambdaIamPolicies(ctx, roleName, ln, lambdaConfig); err != nil {
+					iamErrMu.Lock()
+					iamErrors = append(iamErrors, fmt.Sprintf("lambda %s per-lambda policy: %s", ln, err.Error()))
+					iamErrMu.Unlock()
+					return
 				}
 				if err := r.iamManager.CreateDynamoDBPoliciesForAction(ctx, ln, lambdaRoutes, roleName); err != nil {
 					utils.Warn(ctx, "Failed to reconcile DynamoDB policies", map[string]interface{}{
@@ -2886,6 +3040,68 @@ func (r *dispatcherResource) Update(ctx context.Context, req resource.UpdateRequ
 				"Failed to attach shared IAM policies",
 				strings.Join(iamErrors, "; "),
 			)
+		}
+	}
+
+	// Reconcile SNS/SQS triggers for every lambda that declares them.
+	// updateSingleLambda only calls ReconcileTriggers on Config/Both updates —
+	// a source-only deploy leaves a missing event source mapping missing while
+	// the IAM reconcile above keeps the SQS policy healthy (inventory-prod
+	// order_worker, 2026-11-10; same class as s3arch search_indexer).
+	// ReconcileTriggers is idempotent, so this is safe on every apply.
+	{
+		newLambdaSet := make(map[string]bool, len(lambdasToCreate))
+		for _, created := range lambdasToCreate {
+			newLambdaSet[created] = true
+		}
+
+		lambdasToReconcileTriggers := make([]string, 0)
+		for _, lambdaName := range newLambdas {
+			if newLambdaSet[lambdaName] {
+				continue // Create path already called setupSQSTriggers / setupSNSTriggers
+			}
+			if len(extractSQSTriggers(lambdaConfig, lambdaName)) > 0 ||
+				len(extractSNSTriggers(lambdaConfig, lambdaName)) > 0 {
+				lambdasToReconcileTriggers = append(lambdasToReconcileTriggers, lambdaName)
+			}
+		}
+
+		if len(lambdasToReconcileTriggers) > 0 {
+			utils.Info(ctx, "Reconciling SNS/SQS triggers for lambdas with declared triggers (parallel)", map[string]interface{}{
+				"reconcile_count": len(lambdasToReconcileTriggers),
+				"total_lambdas":   len(newLambdas),
+			})
+
+			triggerManager := NewTriggerManager(r.clients, config)
+			var triggerWg sync.WaitGroup
+			triggerConcurrency := config.DockerBuildConcurrency
+			if triggerConcurrency <= 0 {
+				triggerConcurrency = runtime.NumCPU()
+			}
+			triggerSem := make(chan struct{}, triggerConcurrency)
+			for _, lambdaName := range lambdasToReconcileTriggers {
+				triggerWg.Add(1)
+				go func(ln string) {
+					defer triggerWg.Done()
+					triggerSem <- struct{}{}
+					defer func() { <-triggerSem }()
+
+					lambdaArn := lambdaARNs[ln]
+					if lambdaArn == "" {
+						utils.Warn(ctx, "Could not get Lambda ARN for trigger reconciliation", map[string]interface{}{
+							"lambda": ln,
+						})
+						return
+					}
+					if err := triggerManager.ReconcileTriggers(ctx, ln, lambdaArn, lambdaConfig); err != nil {
+						utils.Warn(ctx, "Failed to reconcile triggers", map[string]interface{}{
+							"lambda": ln,
+							"error":  err.Error(),
+						})
+					}
+				}(lambdaName)
+			}
+			triggerWg.Wait()
 		}
 	}
 
@@ -3012,15 +3228,33 @@ func (r *dispatcherResource) Update(ctx context.Context, req resource.UpdateRequ
 			// Build custom domain URL (always needed for state)
 			customDomainUrl = r.basePathMappingManager.BuildCustomDomainURL(customDomainName)
 
-			// Only do the full sync when gateways were added or removed.
-			// When only routes changed within existing gateways, mappings are unchanged.
+			// Sync when anything could leave a gateway unmapped: gateways added or
+			// removed, the custom domain changed (e.g. DNS switched on for an
+			// existing environment), or a gateway has no mapping in state. Read()
+			// refreshes base_path_mappings from AWS, so a mapping that was never
+			// created or was deleted shows up here as missing. Skipping the sync
+			// in those cases left the custom domain answering 403 for every route.
 			gatewayStructureChanged := len(gatewaysToCreate) > 0 || len(gatewaysToDelete) > 0
-			if gatewayStructureChanged {
+			oldCustomDomainName := ""
+			if !state.CustomDomainName.IsNull() && !state.CustomDomainName.IsUnknown() {
+				oldCustomDomainName = state.CustomDomainName.ValueString()
+			}
+			customDomainChanged := customDomainName != oldCustomDomainName
+			mappingsMissing := false
+			for gateway := range gatewayIDs {
+				if _, exists := oldBasePathMappings[gateway]; !exists {
+					mappingsMissing = true
+					break
+				}
+			}
+			if gatewayStructureChanged || customDomainChanged || mappingsMissing {
 				utils.Info(ctx, "Syncing base path mappings for custom domain", map[string]interface{}{
-					"custom_domain_name": customDomainName,
-					"gateway_count":      len(gatewayIDs),
-					"gateways_created":   gatewaysToCreate,
-					"gateways_deleted":   gatewaysToDelete,
+					"custom_domain_name":    customDomainName,
+					"gateway_count":         len(gatewayIDs),
+					"gateways_created":      gatewaysToCreate,
+					"gateways_deleted":      gatewaysToDelete,
+					"custom_domain_changed": customDomainChanged,
+					"mappings_missing":      mappingsMissing,
 				})
 
 				// Validate custom domain exists
@@ -3042,27 +3276,23 @@ func (r *dispatcherResource) Update(ctx context.Context, req resource.UpdateRequ
 					)
 				}
 
-				// Store successful mappings
-				for gateway := range gatewayIDs {
-					basePathMappings[gateway] = gateway
-				}
-
-				// Update mappings with actual results
+				// Record only the mappings that were actually synced, so a failure
+				// leaves the gateway missing from state and the next apply retries.
 				if mappings != nil {
 					for basePath := range mappings {
 						basePathMappings[basePath] = basePath
 					}
 				}
 			} else {
-				// No gateway structure change — carry forward existing mappings
+				// Every gateway is already mapped on this domain — carry the mappings forward
 				for gateway := range gatewayIDs {
 					basePathMappings[gateway] = gateway
 				}
 			}
 
 			utils.Info(ctx, "Base path mappings resolved", map[string]interface{}{
-				"custom_domain_url":       customDomainUrl,
-				"mapping_count":           len(basePathMappings),
+				"custom_domain_url":         customDomainUrl,
+				"mapping_count":             len(basePathMappings),
 				"gateway_structure_changed": gatewayStructureChanged,
 			})
 		}
@@ -3091,7 +3321,7 @@ func (r *dispatcherResource) Update(ctx context.Context, req resource.UpdateRequ
 
 	// Calculate final hashes
 	routesHash, _ := calculateConfigHash(routes, models, lambdaConfig, config.ReadOnlyTables, config.ReadWriteTables)
-	gatewayHashes, _ := calculateAllGatewayHashes(routes, config.FrontendUrls)
+	gatewayHashes, _ := calculateAllGatewayHashes(routes, gatewayHashInputsFromConfig(config))
 
 	// Update state
 	plan.ID = state.ID
@@ -3155,8 +3385,11 @@ func (r *dispatcherResource) Update(ctx context.Context, req resource.UpdateRequ
 	// This prevents "inconsistent result after apply" errors when only lambda source changes.
 	openAPISpecHashes := r.generateOpenAPISpecsSideEffect(ctx, routes, lambdaARNs, models, config)
 
-
-	if !plan.OpenAPISpecHashes.IsNull() {
+	if plan.OpenAPISpecHashes.IsUnknown() {
+		specMap, diags := types.MapValueFrom(ctx, types.StringType, openAPISpecHashes)
+		resp.Diagnostics.Append(diags...)
+		plan.OpenAPISpecHashes = specMap
+	} else if !plan.OpenAPISpecHashes.IsNull() {
 		// Merge: replace unknown elements with computed values, keep known elements
 		planElements := plan.OpenAPISpecHashes.Elements()
 		mergedElements := make(map[string]attr.Value)
@@ -3271,7 +3504,6 @@ func (r *dispatcherResource) detectGatewayChanges(newGateways []string, oldIDs m
 
 	return toCreate, toUpdate, toDelete
 }
-
 
 // detectLambdaUpdateTasks determines which lambdas need updates and what type of update
 // Returns update tasks with the appropriate update type (source, config, or both)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -172,6 +173,14 @@ func (pm *ParallelManager) createSingleLambda(
 		return result
 	}
 
+	// Attach this lambda's own iam_policy_arns from lambda_config. Previously only
+	// the post-update reconcile pass did this, so a lambda created here (e.g. a
+	// second `function :pay_webhooks` in routes.rb) never received them.
+	if err := iamManager.AttachPerLambdaIamPolicies(ctx, roleName, lambdaName, lambdaConfig); err != nil {
+		result.Error = fmt.Errorf("failed to attach per-lambda IAM policies to role %s: %w", roleName, err)
+		return result
+	}
+
 	// Attach VPC execution policy if this lambda has vpc_config
 	if extractVpcConfig(lambdaConfig, lambdaName) != nil {
 		if err := iamManager.AttachVpcExecutionPolicy(ctx, roleName); err != nil {
@@ -222,12 +231,23 @@ func (pm *ParallelManager) createSingleLambda(
 	timeout, memory := pm.getTimeoutAndMemory(lambdaName, lambdaConfig)
 	vpcConfig := extractVpcConfig(lambdaConfig, lambdaName)
 
-	lambdaArn, err := pm.createLambdaFunction(ctx, functionName, roleArn, lambdaName, buildResult.ZipData, envVars, timeout, memory, vpcConfig)
+	capacity := extractLambdaCapacity(lambdaConfig, lambdaName)
+
+	lambdaArn, err := pm.createLambdaFunction(ctx, functionName, roleArn, lambdaName, buildResult.ZipData, envVars, timeout, memory, vpcConfig, capacity)
 	if err != nil {
 		// Rollback: delete IAM role
 		iamManager.DeleteLambdaRole(ctx, roleName, lambdaName)
 		cloudWatchManager.DeleteLambdaLogGroup(ctx, functionName)
 		result.Error = fmt.Errorf("failed to create Lambda function: %w", err)
+		return result
+	}
+
+	// reserved_concurrency is a separate API (PutFunctionConcurrency), not part of
+	// CreateFunction. A failure here is an error, not a warning: silently running a
+	// public route without its concurrency cap is the outcome this setting exists
+	// to prevent. The function stays in AWS and is adopted on the next apply.
+	if err := pm.applyReservedConcurrency(ctx, functionName, lambdaName, capacity); err != nil {
+		result.Error = err
 		return result
 	}
 
@@ -261,6 +281,7 @@ func (pm *ParallelManager) createLambdaFunction(
 	envVars map[string]string,
 	timeout, memory int64,
 	vpcConfig *VpcConfig,
+	capacity LambdaCapacity,
 ) (string, error) {
 	createInput := &lambda.CreateFunctionInput{
 		FunctionName: aws.String(functionName),
@@ -277,6 +298,10 @@ func (pm *ParallelManager) createLambdaFunction(
 		Tags:       buildResourceTags(pm.config, "Lambda", functionName),
 		Timeout:    aws.Int32(int32(timeout)),
 		MemorySize: aws.Int32(int32(memory)),
+	}
+
+	if capacity.EphemeralStorage > 0 {
+		createInput.EphemeralStorage = &lambdaTypes.EphemeralStorage{Size: aws.Int32(int32(capacity.EphemeralStorage))}
 	}
 
 	// Attach Lambda Layers if specified
@@ -338,7 +363,6 @@ func (pm *ParallelManager) createLambdaFunction(
 	return "", fmt.Errorf("failed to create Lambda function after retries: %w", createErr)
 }
 
-
 // UpdateLambdasInParallel updates multiple Lambda functions concurrently
 // It accepts LambdaUpdateTask structs that specify what type of update is needed
 func (pm *ParallelManager) UpdateLambdasInParallel(
@@ -351,13 +375,13 @@ func (pm *ParallelManager) UpdateLambdasInParallel(
 	cloudWatchManager *CloudWatchManager,
 ) []LambdaResult {
 	startTime := time.Now()
-	
+
 	// Log parallel execution start with unique prefix for grep
 	utils.Info(ctx, "[PARALLEL_UPDATE] Starting parallel Lambda updates", map[string]interface{}{
 		"total_lambdas": len(updateTasks),
 		"concurrency":   pm.concurrency,
 	})
-	
+
 	// Log which lambdas will be updated
 	lambdaNames := make([]string, len(updateTasks))
 	for i, t := range updateTasks {
@@ -371,7 +395,7 @@ func (pm *ParallelManager) UpdateLambdasInParallel(
 	resultChan := make(chan LambdaResult, len(updateTasks))
 
 	sem := make(chan struct{}, pm.concurrency)
-	
+
 	// Track active goroutines for logging
 	var activeCount int32
 	var activeCountMu sync.Mutex
@@ -384,13 +408,13 @@ func (pm *ParallelManager) UpdateLambdasInParallel(
 
 			// Acquire semaphore
 			sem <- struct{}{}
-			
+
 			// Track active count
 			activeCountMu.Lock()
 			activeCount++
 			currentActive := activeCount
 			activeCountMu.Unlock()
-			
+
 			taskStart := time.Now()
 			utils.Info(ctx, "[PARALLEL_UPDATE] Lambda update STARTED", map[string]interface{}{
 				"lambda":          t.Action,
@@ -398,7 +422,7 @@ func (pm *ParallelManager) UpdateLambdasInParallel(
 				"active_workers":  currentActive,
 				"max_concurrency": pm.concurrency,
 			})
-			
+
 			defer func() {
 				<-sem
 				activeCountMu.Lock()
@@ -407,13 +431,13 @@ func (pm *ParallelManager) UpdateLambdasInParallel(
 			}()
 
 			result := pm.updateSingleLambda(ctx, t.Action, t.UpdateType, t.ARN, buildResults[t.Action], routes, lambdaConfig, iamManager, cloudWatchManager)
-			
+
 			utils.Info(ctx, "[PARALLEL_UPDATE] Lambda update COMPLETED", map[string]interface{}{
 				"lambda":      t.Action,
 				"success":     result.Success,
 				"duration_ms": time.Since(taskStart).Milliseconds(),
 			})
-			
+
 			resultChan <- result
 		}(task)
 	}
@@ -426,7 +450,7 @@ func (pm *ParallelManager) UpdateLambdasInParallel(
 	for result := range resultChan {
 		results = append(results, result)
 	}
-	
+
 	// Log completion summary
 	successCount := 0
 	failCount := 0
@@ -437,13 +461,13 @@ func (pm *ParallelManager) UpdateLambdasInParallel(
 			failCount++
 		}
 	}
-	
+
 	utils.Info(ctx, "[PARALLEL_UPDATE] Parallel Lambda updates FINISHED", map[string]interface{}{
-		"total_lambdas":    len(updateTasks),
-		"successful":       successCount,
-		"failed":           failCount,
+		"total_lambdas":     len(updateTasks),
+		"successful":        successCount,
+		"failed":            failCount,
 		"total_duration_ms": time.Since(startTime).Milliseconds(),
-		"concurrency_used": pm.concurrency,
+		"concurrency_used":  pm.concurrency,
 	})
 
 	return results
@@ -526,8 +550,10 @@ func (pm *ParallelManager) updateSingleLambda(
 		if iamManager != nil {
 			roleName := fmt.Sprintf("%s-%s-%s-lambda-role", pm.config.AppName, pm.config.Environment, lambdaName)
 
-			// Detach stale policies first to stay within the 10-policy-per-role AWS limit
-			if err := iamManager.ReconcileSharedIamPolicies(ctx, roleName); err != nil {
+			// Detach stale policies first to stay within the 10-policy-per-role AWS limit.
+			// Pass this lambda's own iam_policy_arns so they are kept, not treated as stale.
+			perLambdaArns := extractPerLambdaIamPolicyArns(lambdaConfig, lambdaName)
+			if err := iamManager.ReconcileIamPolicies(ctx, roleName, perLambdaArns); err != nil {
 				utils.Warn(ctx, "Failed to reconcile shared IAM policies before attach", map[string]interface{}{
 					"lambda": lambdaName,
 					"error":  err.Error(),
@@ -536,6 +562,11 @@ func (pm *ParallelManager) updateSingleLambda(
 
 			if err := iamManager.AttachSharedIamPolicies(ctx, roleName); err != nil {
 				result.Error = fmt.Errorf("failed to attach shared IAM policies during update for %s: %w", lambdaName, err)
+				return result
+			}
+
+			if err := iamManager.AttachPerLambdaIamPolicies(ctx, roleName, lambdaName, lambdaConfig); err != nil {
+				result.Error = fmt.Errorf("failed to attach per-lambda IAM policies during update for %s: %w", lambdaName, err)
 				return result
 			}
 		}
@@ -551,26 +582,17 @@ func (pm *ParallelManager) updateSingleLambda(
 		envVars := pm.buildEnvVars(lambdaName, routes, lambdaConfig)
 		timeout, memory := pm.getTimeoutAndMemory(lambdaName, lambdaConfig)
 		vpcConfig := extractVpcConfig(lambdaConfig, lambdaName)
+		capacity := extractLambdaCapacity(lambdaConfig, lambdaName)
 
-		updateConfigInput := &lambda.UpdateFunctionConfigurationInput{
-			FunctionName: aws.String(functionName),
-			Environment: &lambdaTypes.Environment{
-				Variables: envVars,
-			},
-			Timeout:    aws.Int32(int32(timeout)),
-			MemorySize: aws.Int32(int32(memory)),
+		// Concurrency is its own API and must not race the configuration update
+		// (ResourceConflictException while an update is in progress), so apply it
+		// first while the function is known to be idle.
+		if err := pm.applyReservedConcurrency(ctx, functionName, lambdaName, capacity); err != nil {
+			result.Error = err
+			return result
 		}
 
-		if len(pm.config.LambdaLayerArns) > 0 {
-			updateConfigInput.Layers = pm.config.LambdaLayerArns
-		}
-
-		if vpcConfig != nil {
-			updateConfigInput.VpcConfig = &lambdaTypes.VpcConfig{
-				SubnetIds:        vpcConfig.SubnetIds,
-				SecurityGroupIds: vpcConfig.SecurityGroupIds,
-			}
-		}
+		updateConfigInput := buildUpdateFunctionConfigurationInput(functionName, pm.config, envVars, timeout, memory, vpcConfig, capacity)
 
 		_, err := pm.clients.Lambda.UpdateFunctionConfiguration(ctx, updateConfigInput)
 		if err != nil {
@@ -676,6 +698,70 @@ func (pm *ParallelManager) updateSingleLambda(
 	})
 
 	return result
+}
+
+// buildUpdateFunctionConfigurationInput builds the UpdateFunctionConfiguration
+// request for an existing Lambda. Runtime is always set from the provider's
+// ruby_version so that changing ruby_version migrates existing functions
+// (previously only CreateFunction applied it).
+func buildUpdateFunctionConfigurationInput(functionName string, config *DispatcherConfig, envVars map[string]string, timeout, memory int64, vpcConfig *VpcConfig, capacity LambdaCapacity) *lambda.UpdateFunctionConfigurationInput {
+	// ephemeral_storage is always sent so removing the key reverts /tmp to the
+	// 512 MB default instead of leaving a larger size behind.
+	ephemeral := capacity.EphemeralStorage
+	if ephemeral <= 0 {
+		ephemeral = defaultEphemeralStorageMB
+	}
+	input := &lambda.UpdateFunctionConfigurationInput{
+		FunctionName: aws.String(functionName),
+		Runtime:      lambdaTypes.Runtime(config.GetLambdaRuntime()),
+		Environment: &lambdaTypes.Environment{
+			Variables: envVars,
+		},
+		Timeout:          aws.Int32(int32(timeout)),
+		MemorySize:       aws.Int32(int32(memory)),
+		EphemeralStorage: &lambdaTypes.EphemeralStorage{Size: aws.Int32(int32(ephemeral))},
+	}
+
+	if len(config.LambdaLayerArns) > 0 {
+		input.Layers = config.LambdaLayerArns
+	}
+
+	if vpcConfig != nil {
+		input.VpcConfig = &lambdaTypes.VpcConfig{
+			SubnetIds:        vpcConfig.SubnetIds,
+			SecurityGroupIds: vpcConfig.SecurityGroupIds,
+		}
+	}
+
+	return input
+}
+
+// applyReservedConcurrency sets or clears a function's reserved concurrency to
+// match config/lambda/<fn>.yml. Absent key → DeleteFunctionConcurrency (no
+// reservation), which is a no-op when none is set, so removing the key from
+// YAML releases the reservation on the next config update.
+func (pm *ParallelManager) applyReservedConcurrency(ctx context.Context, functionName, lambdaName string, capacity LambdaCapacity) error {
+	if capacity.ReservedConcurrency == nil {
+		if _, err := pm.clients.Lambda.DeleteFunctionConcurrency(ctx, &lambda.DeleteFunctionConcurrencyInput{
+			FunctionName: aws.String(functionName),
+		}); err != nil && !strings.Contains(err.Error(), "ResourceNotFoundException") {
+			return fmt.Errorf("failed to clear reserved concurrency for %s: %w", lambdaName, err)
+		}
+		return nil
+	}
+
+	value := *capacity.ReservedConcurrency
+	if _, err := pm.clients.Lambda.PutFunctionConcurrency(ctx, &lambda.PutFunctionConcurrencyInput{
+		FunctionName:                 aws.String(functionName),
+		ReservedConcurrentExecutions: aws.Int32(int32(value)),
+	}); err != nil {
+		return fmt.Errorf("failed to set reserved_concurrency=%d for %s (the account must keep 100 unreserved executions; check `aws lambda get-account-settings`): %w", value, lambdaName, err)
+	}
+	utils.Info(ctx, "Applied reserved concurrency", map[string]interface{}{
+		"lambda":               lambdaName,
+		"reserved_concurrency": value,
+	})
+	return nil
 }
 
 // waitForLambdaReady waits for a Lambda function to be ready for updates
@@ -939,9 +1025,9 @@ func (pm *ParallelManager) addLambdaPermissionsForGateway(
 	}
 
 	utils.Info(ctx, "Adding Lambda invoke permissions for API Gateway", map[string]interface{}{
-		"api_id":         apiID,
-		"route_count":    len(routes),
-		"lambdas_needed": len(lambdasNeeded),
+		"api_id":            apiID,
+		"route_count":       len(routes),
+		"lambdas_needed":    len(lambdasNeeded),
 		"lambdas_available": len(lambdaARNs),
 	})
 
@@ -956,10 +1042,10 @@ func (pm *ParallelManager) addLambdaPermissionsForGateway(
 			if route.Lambda != "" && !contains(missingLambdas, route.Lambda) {
 				missingLambdas = append(missingLambdas, route.Lambda)
 				utils.Warn(ctx, "Lambda ARN not found in map - cannot add API Gateway permission", map[string]interface{}{
-					"lambda":     route.Lambda,
-					"route_path": route.Path,
-					"route_verb": route.Verb,
-					"api_id":     apiID,
+					"lambda":            route.Lambda,
+					"route_path":        route.Path,
+					"route_verb":        route.Verb,
+					"api_id":            apiID,
 					"available_lambdas": getMapKeys(lambdaARNs),
 				})
 			}
@@ -1213,7 +1299,6 @@ func (pm *ParallelManager) deleteSingleGateway(
 
 	return result
 }
-
 
 // Helper functions
 
@@ -1574,6 +1659,107 @@ type LambdaStateResult struct {
 	LastModified string
 	EnvVars      map[string]string // Actual env vars from AWS for drift detection
 	Error        error
+}
+
+// RolePolicyStateResult is the result of reading the managed policies attached
+// to one Lambda's execution role from AWS.
+type RolePolicyStateResult struct {
+	Action             string
+	RoleName           string
+	AttachedPolicyArns []string
+	Error              error
+}
+
+// ReadRolePoliciesInParallel lists the managed policies attached to each lambda's
+// execution role concurrently. Used by Read for IAM policy drift detection.
+func (pm *ParallelManager) ReadRolePoliciesInParallel(
+	ctx context.Context,
+	lambdas []string,
+	iamManager *IAMManager,
+) []RolePolicyStateResult {
+	results := make([]RolePolicyStateResult, 0, len(lambdas))
+	resultChan := make(chan RolePolicyStateResult, len(lambdas))
+
+	sem := make(chan struct{}, pm.concurrency)
+
+	var wg sync.WaitGroup
+	for _, lambdaName := range lambdas {
+		wg.Add(1)
+		go func(name string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			roleName := fmt.Sprintf("%s-%s-%s-lambda-role", pm.config.AppName, pm.config.Environment, name)
+			result := RolePolicyStateResult{Action: name, RoleName: roleName}
+			result.AttachedPolicyArns, result.Error = iamManager.ListAttachedPolicyArns(ctx, roleName)
+			resultChan <- result
+		}(lambdaName)
+	}
+
+	go func() {
+		wg.Wait()
+		close(resultChan)
+	}()
+
+	for result := range resultChan {
+		results = append(results, result)
+	}
+	return results
+}
+
+// DetectIamPolicyDrift returns the actions of existing Lambdas whose execution
+// role is missing one or more of its desired managed policies (shared_iam_policy_arns
+// plus the lambda's own iam_policy_arns from lambda_config). Only lambdas that
+// exist, read successfully, and declare at least one managed policy are checked,
+// so lambdas with nothing to verify cost no IAM calls. A role that fails to list
+// (including NoSuchEntity) is logged and skipped rather than reported as drift.
+func (pm *ParallelManager) DetectIamPolicyDrift(
+	ctx context.Context,
+	results []LambdaStateResult,
+	lambdaConfig map[string]interface{},
+	iamManager *IAMManager,
+) []string {
+	desiredByLambda := make(map[string][]string)
+	var toCheck []string
+	for _, result := range results {
+		if !result.Exists || result.Error != nil {
+			continue
+		}
+		desired := desiredIamPolicyArns(lambdaConfig, result.Action, pm.config.SharedIamPolicyArns)
+		if len(desired) == 0 {
+			continue
+		}
+		desiredByLambda[result.Action] = desired
+		toCheck = append(toCheck, result.Action)
+	}
+	if len(toCheck) == 0 {
+		return nil
+	}
+
+	var drifted []string
+	for _, roleResult := range pm.ReadRolePoliciesInParallel(ctx, toCheck, iamManager) {
+		if roleResult.Error != nil {
+			utils.Warn(ctx, "Failed to read attached role policies for IAM drift detection — skipping", map[string]interface{}{
+				"lambda":    roleResult.Action,
+				"role_name": roleResult.RoleName,
+				"error":     roleResult.Error.Error(),
+			})
+			continue
+		}
+		missing := missingIamPolicyArns(desiredByLambda[roleResult.Action], roleResult.AttachedPolicyArns)
+		if len(missing) == 0 {
+			continue
+		}
+		utils.Warn(ctx, "IAM policy drift detected — role is missing desired managed policies", map[string]interface{}{
+			"lambda":       roleResult.Action,
+			"role_name":    roleResult.RoleName,
+			"missing_arns": missing,
+		})
+		drifted = append(drifted, roleResult.Action)
+	}
+	sort.Strings(drifted)
+	return drifted
 }
 
 // GatewayStateResult represents the result of reading Gateway state from AWS

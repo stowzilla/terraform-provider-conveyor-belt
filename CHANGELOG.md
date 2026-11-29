@@ -5,11 +5,69 @@ All notable changes to `terraform-provider-conveyor-belt` will be documented in 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.0.24] - 2026-11-28
 
 ### Added
 
 - **SQS event source mappings now support production worker controls** — `sqs_triggers` accepts `report_batch_item_failures`, `maximum_batching_window_in_seconds`, and `maximum_concurrency` in addition to `queue_arn`, `batch_size`, and `enabled`. These settings are reconciled on create and update, enabling per-record partial failure responses and bounded Lambda worker concurrency.
+
+## [0.0.23] - 2026-11-24
+
+### Fixed
+
+- **Turning on a custom domain for an existing environment now creates its base path mappings** — `Update()` only synced base path mappings when gateways were added or removed. Setting `custom_domain_name` on an environment that already had its gateways (DNS switched on after the first deploy) took the "carry forward" branch, which wrote every gateway into `base_path_mappings` state without calling AWS. The custom domain existed with zero mappings, so every request to it got API Gateway's bare `403 {"message":"Forbidden"}` with no CORS headers, which browsers report as a failed preflight. Seen on solarpunkit dev and prod after moving to `app.solarpunkit.com`. The sync now also runs when the custom domain changed or a gateway has no mapping in the refreshed state (`Read()` already refreshes mappings from AWS, so environments stuck in this state heal on their next apply). A failed sync no longer records the unsynced gateways as mapped. `SyncBasePathMappings` was already idempotent, so mappings created by hand are left alone.
+
+## [0.0.22] - 2026-11-10
+
+### Fixed
+
+- **Missing SQS (and SNS) event source mappings are recreated on every apply** — Lambdas that declare `sqs_triggers` / `sns_triggers` already got their SQS IAM policy reconciled on every apply, but `ReconcileTriggers` (which creates the Lambda event source mapping / SNS subscription) only ran on create or when the Lambda *config* hash changed. A source-only `belt deploy` therefore left a missing mapping missing forever while the IAM policy stayed healthy — the worker looked wired up (`belt lambda-config` showed the trigger, role had `sqs:ReceiveMessage`) and still never consumed the queue. Seen on solarpunkit `inventory-prod-order_worker` (Sync Shopify hung with ~200 queued messages) and previously on Stowzilla's `search_indexer`. `Update()` now calls `ReconcileTriggers` in parallel for every non-new lambda that declares triggers, matching the IAM reconcile pattern. Idempotent; no plan-time API cost.
+
+## [0.0.21] - 2026-11-06
+
+### Fixed
+
+- **"Provider produced inconsistent final plan" after big changes** — When the config held a known map/list/object with an unknown element (typically `lambda_env_refs = { kms_arn = aws_kms_key.new.arn }` for a resource created in the same apply, or an alarm `sns_topic_arn`/Cognito ARN), `buildConfigFromModel` failed on `lambda_env_refs.ElementsAs` and `ModifyPlan` returned early. Every hash attribute has `UseStateForUnknown`, so the plan promised the prior state's `routes_hash`, `lambda_*_hashes`, `gateway_hashes` and `openapi_spec_hashes`; the apply-time re-plan, with the ARN now known, computed the real values and Terraform aborted. The retry worked because nothing was unknown any more. Now: unknown `lambda_env_refs` entries are skipped instead of erroring; if `req.Config` is not fully known, all config-derived hashes (and gateway, model and OpenAPI spec hashes, and base path mappings) are deferred to apply; and any remaining `ModifyPlan` error path marks the hashes unknown rather than leaving state values in the plan. Source hashes are still computed at plan time, so source diffs stay visible. Also: `gem build` for PATH gems writes to a scratch directory instead of the PATH remote, and `hashPathGemContents` ignores `*.gem`. (Fizzy #1878)
+
+## [0.0.20] - 2026-11-02
+
+### Fixed
+
+- **PATH gems no longer rebuild every Lambda on every plan** — Any app whose `Gemfile.lock` had a `PATH remote:` (a sibling gem checkout, or a monorepo root like belt-connect's demo-app → `../..`) planned "1 to change" forever: `ModifyPlan` marked `lambda_hashes`/`lambda_source_hashes` unknown whenever PATH gems existed, and the apply-time hash walked the entire remote including `.git/` internals, `tmp/` (where agent logs land), `node_modules/`, `vendor/`, specs, and the provider's own `.conveyor-belt/openapi/*.json`, so no two applies ever agreed and every one rebuilt every function (~5 min of Docker for nothing). PATH remotes are now hashed like any other source — at plan time — with a walker that honors the remote's root `.gitignore` (comments, negation, anchored and directory-only patterns, `*`/`?`/`**`) and always skips dot-directories plus `tmp`, `log(s)`, `node_modules`, `vendor`, `coverage`, `spec`, `test(s)`, `features`, `pkg`, `doc(s)`. `hashDirectoryContents` (shared dirs, gem dirs, `vendor/cache`) also skips dot-directories now. A clean tree gives "No changes"; a real source edit in the gem still rebuilds. (Fizzy #1756)
+- **`reserved_concurrency` and `ephemeral_storage` in `config/lambda/<fn>.yml` are applied** — Both keys were passed through `convertToLambdaConfig` and then consumed by nothing, so `PutFunctionConcurrency` was never called and `/tmp` stayed at 512 MB. `reserved_concurrency` now calls `PutFunctionConcurrency` after create and before each config update (absent key → `DeleteFunctionConcurrency`, so removing it releases the reservation); `ephemeral_storage` is sent on `CreateFunction` and always on `UpdateFunctionConfiguration` (absent → 512 MB). Both are part of the config hash (omitted when unset, so existing hashes don't churn), and both are validated at plan time (`reserved_concurrency` integer ≥ 0, `ephemeral_storage` 512–10240) instead of being dropped. A `PutFunctionConcurrency` failure (e.g. an account whose limit can't spare the 100 unreserved executions AWS requires) fails the apply with the AWS message rather than deploying a public route without its cap. (Fizzy #1756)
+- **CORS never answers `*` any more when `frontend_urls` has several entries** — The Lambda runtime already echoed the matching origin per request, but the mock `OPTIONS` preflight and the gateway error responses (401/403/404/5xx) fell back to `*` for multi-origin apps. The `OPTIONS` mock now carries a VTL response template that sets `Access-Control-Allow-Origin` to the request's `Origin` when it is in `frontend_urls` (static fallback: the first URL). Gateway responses cannot evaluate a template against the request, so with several URLs they map the header from `method.request.header.Origin` — functionally what `*` gave (these responses never carry `Allow-Credentials`) without advertising a wildcard. Single-URL apps are unchanged. The imperative `conveyor_belt_gateway` path gets the same treatment. (Fizzy #1756)
+- **API Gateway 429s get an honest body** — `THROTTLED` and `QUOTA_EXCEEDED` gateway responses are now defined (status 429, CORS headers) with a "Too Many Requests … wait a moment and try again" body instead of falling through to `DEFAULT_4XX`'s "unsupported HTTP method" hint. (Fizzy #1756)
+- **Docker build failures carry a one-line hint** — `Operation not permitted` while installing a native extension in the shared-gem build (Docker Desktop file-sharing state, fixed by restarting Docker) and "Cannot connect to the Docker daemon" are called out ahead of the bundler output. (Fizzy #1756)
+
+### Added
+
+- **Throttling knobs** — `throttle = { rate = <rps>, burst = <n> }` on `conveyor_belt` sets the stage-level default (`*/*` method settings) for every gateway. Per-route limits come from `throttle: { rate:, burst: }` in `config/lambda/<fn>.yml` (applies to every route that Lambda serves; `shared:` works too) or from a route-level `throttle` in the routes JSON (wins over the Lambda's; needs a Belt release that emits it). Limits land as stage method settings after each gateway deployment and are reconciled declaratively: method-level overrides that are no longer configured are removed. Throttle changes are part of the gateway hash, so they show as "Gateways to UPDATE". Values are validated at plan time (rate > 0, burst > 0). (Fizzy #1756)
+- **`waf_web_acl_arn`** — Associates a REGIONAL WAFv2 web ACL with every gateway stage (one line instead of an `aws_wafv2_web_acl_association` per gateway spliced onto `api_gateway_ids`). Removing the attribute detaches the ACL the provider attached; an ACL attached by other means is left alone. May reference a web ACL created in the same apply (gateway hashes defer to apply when unknown). (Fizzy #1756)
+
+## [0.0.19] - 2026-11-01
+
+### Fixed
+
+- **A new environment's Lambdas now get their `config/lambda/*.yml` settings on the first apply** — `Create()` built every function from `extractLambdaConfig(plan)`, which is only the HCL `lambda_config` map, and never used the YAML from `lambda_config_dir` that `buildConfigFromModel` had already merged in. A fresh environment (every new nested env, e.g. `belt generate environment fizzy-1580 dev`) therefore came up with only the built-in env vars (`APP_NAME`, `ENVIRONMENT`, table names, CORS): no YAML `env_vars` (`COGNITO_USER_POOL_ID`, bucket names, `ref()` values), no YAML `iam_policy_arns`, triggers or timeout/memory. The hashes Create stored were computed from the same partial config, so the *second* apply saw a diff and fixed it, which is why "deploy twice" was the workaround. `Create()` now uses the merged `config.LambdaConfig`, the same config `Update()` and `ModifyPlan()` use. `Read()` does too, so its env var and IAM drift checks compare against the YAML settings as well; an environment already deployed without them is flagged and repaired on its next apply. (Fizzy #1734)
+
+## [0.0.18] - 2026-10-31
+
+### Fixed
+
+- **An existing Lambda whose role is missing its `iam_policy_arns` (or `shared_iam_policy_arns`) is now reported as drift** — 0.0.17 made the `Update()` IAM reconcile always re-attach per-lambda `iam_policy_arns`, but Terraform only calls `Update()` when the plan has a diff. A function deployed by an earlier provider version (e.g. `pay_webhooks` on Posh Nosh dev) had its config hash already in state, so `belt deploy` produced "No changes" and the reconcile never ran; the role stayed without its policies indefinitely. `Read()` now lists each role's attached managed policies (one `ListAttachedRolePolicies` per lambda that declares any, in parallel) and compares them with the desired set. When a desired ARN is missing it clears that lambda's config and combined hashes in state, so the next plan shows it under "Lambdas to UPDATE" and apply re-attaches the policies. Lambdas with no managed policies to check cost no extra IAM calls; a role that fails to list is logged and skipped rather than flagged. (Fizzy #1721)
+
+## [0.0.17] - 2026-10-31
+
+### Fixed
+
+- **Per-lambda `iam_policy_arns` are now attached to every Lambda, not just the ones that happen to be reconciled** — A function's `iam_policy_arns` (from `config/lambda/<fn>.yml` or the HCL `lambda_config` map) were only attached in the post-update IAM reconcile pass, which runs for lambdas whose config hash changed or that declare `dynamodb_tables`/`sqs_triggers`. The Lambda *create* path never attached them, so a second function declared with `function :pay_webhooks do … end` came up with only the basic execution role plus the generated inline policies, and nothing ever revisited it because its config hash never changed again. Worse, the config-update path and the reconcile pass called `ReconcileSharedIamPolicies`, which detaches any customer-managed policy that is not in `shared_iam_policy_arns`, so a per-lambda policy that *was* attached could be stripped on the next config change. Three changes: the create path now attaches per-lambda policies right after the shared ones; reconciliation treats a lambda's own `iam_policy_arns` as desired (new `ReconcileIamPolicies`) so they are never detached as stale; and lambdas that declare `iam_policy_arns` are always included in the per-apply IAM reconcile, so existing deployments catch up on their next `belt deploy` with no config change needed. (Fizzy #1717)
+
+## [0.0.16] - 2026-10-23
+
+### Fixed
+
+- **Changing `ruby_version` now migrates existing Lambdas (e.g. Ruby 3.4 → 4.0)** — Previously `ruby_version` was only applied at `CreateFunction`: `UpdateFunctionConfiguration` never set `Runtime`, and nothing flagged existing functions as changed, so switching `ruby_version = "4.0"` produced no plan diff and existing functions stayed on `ruby3.4` forever. `UpdateFunctionConfiguration` now always sets `Runtime` from `ruby_version`, and Read compares each deployed function's runtime with the expected one; on mismatch it clears that function's source and config hashes in state so the next plan shows it under "Lambdas to UPDATE" and apply rebuilds the code with the matching build image (`build-ruby4.0`, so `vendor/bundle/ruby/4.0.0` matches the runtime ABI) before updating the runtime. Ruby version is intentionally not part of the lambda hashes, so upgrading the provider alone does not redeploy anything.
+- **`conveyor_belt_lambda` now honors provider-level `ruby_version`** — The standalone lambda resource ignored `ruby_version` entirely (always `ruby3.4` and the 3.4 build image). It now uses the derived runtime on create/update and the derived build image when `docker_build_image` is not set.
 
 ## [0.0.15] - 2026-09-11
 
