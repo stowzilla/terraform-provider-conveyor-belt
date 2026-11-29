@@ -3231,3 +3231,110 @@ func TestReconcileSQSTriggers_DeleteFailureContinues(t *testing.T) {
 		t.Errorf("Expected 2 delete calls, got %d", deleteCallCount)
 	}
 }
+
+// ============================================================================
+// SQS event source mapping controls (report_batch_item_failures, etc.)
+// ============================================================================
+
+func TestExtractSQSTriggers_WorkerControls(t *testing.T) {
+	lambdaConfig := map[string]interface{}{
+		"jobs": map[string]interface{}{
+			"sqs_triggers": []interface{}{
+				map[string]interface{}{
+					"queue_arn":                          "arn:aws:sqs:us-east-1:123456789012:jobs",
+					"maximum_batching_window_in_seconds": 1,
+					"maximum_concurrency":                int64(10),
+					"report_batch_item_failures":         true,
+				},
+			},
+		},
+	}
+	triggers := extractSQSTriggers(lambdaConfig, "jobs")
+	if len(triggers) != 1 {
+		t.Fatalf("Expected 1 trigger, got %d", len(triggers))
+	}
+	got := triggers[0]
+	if got.MaximumBatchingWindowInSeconds != 1 || got.MaximumConcurrency != 10 || !got.ReportBatchItemFailures {
+		t.Errorf("Worker controls not extracted: %+v", got)
+	}
+}
+
+func TestExtractSQSTriggers_WorkerControlsDefaultOff(t *testing.T) {
+	lambdaConfig := map[string]interface{}{
+		"jobs": map[string]interface{}{
+			"sqs_triggers": []interface{}{
+				map[string]interface{}{"queue_arn": "arn:aws:sqs:us-east-1:123456789012:jobs"},
+			},
+		},
+	}
+	got := extractSQSTriggers(lambdaConfig, "jobs")[0]
+	if got.MaximumBatchingWindowInSeconds != 0 || got.MaximumConcurrency != 0 || got.ReportBatchItemFailures {
+		t.Errorf("Expected worker controls to default off, got %+v", got)
+	}
+}
+
+// AWS omits ScalingConfig on mappings created without a maximum concurrency,
+// which is every mapping that predates these controls.
+func TestExistingSQSTriggerFromMapping_UnsetOptionalFields(t *testing.T) {
+	got := existingSQSTriggerFromMapping(lambdatypes.EventSourceMappingConfiguration{
+		EventSourceArn: aws.String("arn:aws:sqs:us-east-1:123456789012:orders"),
+		UUID:           aws.String("uuid-1"),
+		BatchSize:      aws.Int32(10),
+		State:          aws.String("Enabled"),
+	})
+	if got.MaximumConcurrency != 0 || got.MaximumBatchingWindowInSeconds != 0 || got.ReportBatchItemFailures {
+		t.Errorf("Expected unset controls to read as zero values, got %+v", got)
+	}
+	if got.UUID != "uuid-1" || got.BatchSize != 10 || !got.Enabled {
+		t.Errorf("Basic fields not read: %+v", got)
+	}
+}
+
+func TestExistingSQSTriggerFromMapping_AllControls(t *testing.T) {
+	got := existingSQSTriggerFromMapping(lambdatypes.EventSourceMappingConfiguration{
+		EventSourceArn:                 aws.String("arn:aws:sqs:us-east-1:123456789012:jobs"),
+		UUID:                           aws.String("uuid-2"),
+		BatchSize:                      aws.Int32(10),
+		State:                          aws.String("Enabled"),
+		MaximumBatchingWindowInSeconds: aws.Int32(1),
+		ScalingConfig:                  &lambdatypes.ScalingConfig{MaximumConcurrency: aws.Int32(10)},
+		FunctionResponseTypes:          []lambdatypes.FunctionResponseType{lambdatypes.FunctionResponseTypeReportBatchItemFailures},
+	})
+	if got.MaximumConcurrency != 10 || got.MaximumBatchingWindowInSeconds != 1 || !got.ReportBatchItemFailures {
+		t.Errorf("Controls not read: %+v", got)
+	}
+}
+
+func TestDiffSQSTriggers_WorkerControlChangeIsUpdate(t *testing.T) {
+	queueArn := "arn:aws:sqs:us-east-1:123456789012:jobs"
+	existing := []ExistingSQSTrigger{{QueueArn: queueArn, UUID: "uuid-3", BatchSize: 10, Enabled: true}}
+	desired := []SQSTriggerConfig{{QueueArn: queueArn, BatchSize: 10, Enabled: true, ReportBatchItemFailures: true}}
+
+	result := diffSQSTriggers(desired, existing)
+	if len(result.ToCreate) != 0 || len(result.ToDelete) != 0 || len(result.ToUpdate) != 1 {
+		t.Fatalf("Expected exactly one update, got %+v", result)
+	}
+	if result.ToUpdate[0].UUID != "uuid-3" || !result.ToUpdate[0].Config.ReportBatchItemFailures {
+		t.Errorf("Unexpected update: %+v", result.ToUpdate[0])
+	}
+
+	if again := diffSQSTriggers(desired, []ExistingSQSTrigger{{QueueArn: queueArn, UUID: "uuid-3", BatchSize: 10, Enabled: true, ReportBatchItemFailures: true}}); len(again.ToUpdate) != 0 {
+		t.Errorf("Expected no update once the mapping matches, got %+v", again.ToUpdate)
+	}
+}
+
+func TestSQSMappingInputHelpers(t *testing.T) {
+	if types := sqsFunctionResponseTypes(true); len(types) != 1 || types[0] != lambdatypes.FunctionResponseTypeReportBatchItemFailures {
+		t.Errorf("Expected ReportBatchItemFailures, got %v", types)
+	}
+	// An empty (non-nil) list is what clears the setting on UpdateEventSourceMapping.
+	if types := sqsFunctionResponseTypes(false); types == nil || len(types) != 0 {
+		t.Errorf("Expected empty non-nil list, got %#v", types)
+	}
+	if cfg := sqsScalingConfig(10); cfg == nil || aws.ToInt32(cfg.MaximumConcurrency) != 10 {
+		t.Errorf("Expected MaximumConcurrency 10, got %+v", cfg)
+	}
+	if cfg := sqsScalingConfig(0); cfg == nil || cfg.MaximumConcurrency != nil {
+		t.Errorf("Expected empty ScalingConfig, got %+v", cfg)
+	}
+}
