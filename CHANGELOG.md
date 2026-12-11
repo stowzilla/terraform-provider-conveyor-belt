@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Wildcard `frontend_urls` work in CORS preflights again** — since 0.0.20 the OPTIONS mock echoed an Origin only on an exact match and otherwise fell back to `frontend_urls[0]`. With `https://*.example.com` listed first, browsers got that pattern back in `Access-Control-Allow-Origin` and rejected every preflight. Wildcard entries now match per request (anchored, one or more DNS labels per `*`), the static fallback is the first non-wildcard URL, a lone wildcard URL also gets the template and origin-echoing gateway responses, the route-processor OPTIONS path writes the template instead of `{}`, and the CORS repair/drift checks compare the origin and template too.
+- **A provider upgrade now redeploys gateways that use a wildcard origin** — the gateway hash only covered the sorted `frontend_urls`, so a new OPTIONS template (or a reorder that changed the fallback origin) planned as a no-op and existing gateways kept the old preflight. With a wildcard in `frontend_urls`, the hash now also covers the fallback origin and the rendered template. Apps without a wildcard hash, and render their OPTIONS template, exactly as before, so they see no change on upgrade.
+- **`FRONTEND_URL` is never a wildcard pattern** — the Lambda env var was `frontend_urls[0]`, which is `https://*.example.com` when the pattern is listed first. It is now the first non-wildcard URL, the same origin the preflight falls back to. `CORS_ALLOWED_ORIGINS` still carries the full list, patterns included.
 
 ## [0.0.24] - 2026-11-28
 

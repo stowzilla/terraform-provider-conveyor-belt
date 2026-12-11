@@ -404,6 +404,16 @@ Reserved concurrency needs headroom: AWS keeps 100 unreserved executions per acc
 
 Real responses echo the matching origin from the Lambda runtime. The mock `OPTIONS` preflight does the same via a VTL response template (`$context.responseOverride`) with the first URL as the static fallback. Gateway error responses (401/403/404/429/5xx, produced before any integration runs) cannot evaluate a template against the request, so with several URLs they map `Access-Control-Allow-Origin` from the request's `Origin` header — functionally what `*` gave before, since those responses never carry `Access-Control-Allow-Credentials`, but without advertising a wildcard. Single-URL apps always get the exact URL.
 
+#### Wildcard origins
+
+`frontend_urls` may contain patterns such as `https://*.example.com` for apps that hand out a subdomain per account or event. Each `*` matches one or more DNS labels, so the pattern covers `https://titusville.example.com` and `https://a.b.example.com`, but not `https://example.com` (list the apex separately), `http://…`, another port, or look-alikes like `https://evilexample.com` and `https://a.example.com.evil.com`. New subdomains work without a redeploy.
+
+```hcl
+frontend_urls = ["https://example.com", "https://*.example.com"]
+```
+
+The `OPTIONS` preflight echoes an Origin that equals a literal URL or matches a pattern. Anything else gets the first non-wildcard URL, which is also what `FRONTEND_URL` is set to in the Lambda environment, so list at least one literal URL. `CORS_ALLOWED_ORIGINS` carries the full list, patterns included, for the Lambda runtime. Gateway error responses echo the request's Origin whenever a pattern is configured, as they do with several URLs.
+
 #### Partial Configs (Shared YAML)
 
 Share configuration between a subset of lambdas using underscore-prefixed partials:

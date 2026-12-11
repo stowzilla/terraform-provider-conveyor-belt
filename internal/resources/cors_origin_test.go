@@ -4,6 +4,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"terraform-provider-conveyor-belt/internal/utils"
 )
 
 func TestGetCORSOriginForConfigSkipsWildcards(t *testing.T) {
@@ -81,5 +83,54 @@ func TestCorsGatewayResponseOriginEchoesForWildcard(t *testing.T) {
 	}
 	if got := corsGatewayResponseOrigin(&DispatcherConfig{FrontendUrls: []string{"https://app.example.com"}}); got != "'https://app.example.com'" {
 		t.Errorf("single literal: got %q", got)
+	}
+}
+
+func TestCorsOriginOverrideTemplateUnchangedForLiteralOnlyConfigs(t *testing.T) {
+	// Byte-for-byte what 0.0.20-0.0.24 rendered, so apps without a wildcard
+	// see no OPTIONS drift on upgrade.
+	cfg := &DispatcherConfig{FrontendUrls: []string{"https://app.example.com", "https://admin.example.com"}}
+	want := "#set($origin = $input.params().header.get('Origin'))\n" +
+		"#set($allowed = ['https://app.example.com', 'https://admin.example.com'])\n" +
+		"#if($origin && $allowed.contains($origin))\n" +
+		"#set($context.responseOverride.header.Access-Control-Allow-Origin = $origin)\n" +
+		"#end\n{}"
+	if got := corsOriginOverrideTemplate(cfg); got != want {
+		t.Errorf("literal-only template =\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestGatewayHashTracksWildcardCors(t *testing.T) {
+	routes := []utils.Route{{Gateway: "api", Verb: "GET", Path: "/things"}}
+	hash := func(urls ...string) string {
+		hashes, err := calculateAllGatewayHashes(routes, gatewayHashInputs{FrontendUrls: urls})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return hashes["api"]
+	}
+
+	// Literal-only configs keep hashing on the sorted URL list alone, so order
+	// does not matter and upgrading the provider redeploys nothing.
+	if hash("https://a.example.com", "https://b.example.com") != hash("https://b.example.com", "https://a.example.com") {
+		t.Error("literal-only hash should not depend on URL order")
+	}
+
+	// With a wildcard the fallback origin is part of the hash: reordering the
+	// literal URLs changes the fallback and must redeploy the gateway.
+	if hash("https://*.example.com", "https://example.com", "https://www.example.com") ==
+		hash("https://*.example.com", "https://www.example.com", "https://example.com") {
+		t.Error("changing the fallback origin should change the gateway hash")
+	}
+
+	// And the wildcard fingerprint differs from the plain sorted-URL one, so
+	// gateways deployed by an older provider pick up the new OPTIONS template.
+	sorted := `["https://*.example.com","https://example.com"]`
+	legacy, err := calculateGatewayHash(routes, sorted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hash("https://*.example.com", "https://example.com") == legacy {
+		t.Error("wildcard config should not hash like the pre-wildcard provider")
 	}
 }

@@ -279,19 +279,21 @@ func corsOriginPattern(u string) string {
 	return "^" + strings.Join(parts, `[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*`) + "$"
 }
 
-// needsCorsOriginTemplate reports whether the OPTIONS mock needs a VTL
-// template to choose Access-Control-Allow-Origin per request: true with more
-// than one frontend URL, or with any wildcard pattern.
-func needsCorsOriginTemplate(config *DispatcherConfig) bool {
-	if len(config.FrontendUrls) > 1 {
-		return true
-	}
+// hasWildcardOrigin reports whether any frontend URL is a wildcard pattern.
+func hasWildcardOrigin(config *DispatcherConfig) bool {
 	for _, u := range config.FrontendUrls {
 		if isWildcardOrigin(u) {
 			return true
 		}
 	}
 	return false
+}
+
+// needsCorsOriginTemplate reports whether the OPTIONS mock needs a VTL
+// template to choose Access-Control-Allow-Origin per request: true with more
+// than one frontend URL, or with any wildcard pattern.
+func needsCorsOriginTemplate(config *DispatcherConfig) bool {
+	return len(config.FrontendUrls) > 1 || hasWildcardOrigin(config)
 }
 
 // corsOriginOverrideTemplate returns the VTL mapping template for a mock
@@ -335,7 +337,13 @@ func corsOriginOverrideTemplate(config *DispatcherConfig) string {
 		}
 		b.WriteString("])\n")
 	}
-	b.WriteString("#if($origin && (" + strings.Join(conditions, " || ") + "))\n")
+	// A single condition stays unparenthesized so literal-only configs render
+	// the exact template they had before wildcard support.
+	condition := strings.Join(conditions, " || ")
+	if len(conditions) > 1 {
+		condition = "(" + condition + ")"
+	}
+	b.WriteString("#if($origin && " + condition + ")\n")
 	b.WriteString("#set($context.responseOverride.header.Access-Control-Allow-Origin = $origin)\n")
 	b.WriteString("#end\n{}")
 	return b.String()
@@ -1178,6 +1186,16 @@ func calculateAllGatewayHashes(routes []utils.Route, inputs gatewayHashInputs) (
 		sort.Strings(sorted)
 		fp, _ := json.Marshal(sorted)
 		baseFingerprint = string(fp)
+
+		// With a wildcard origin, the OPTIONS template and the fallback origin
+		// are derived by the provider, so hash them too: a provider upgrade
+		// that changes either, or a reorder that changes the fallback, then
+		// redeploys the gateway. Literal-only configs hash exactly as before.
+		corsConfig := &DispatcherConfig{FrontendUrls: inputs.FrontendUrls}
+		if hasWildcardOrigin(corsConfig) {
+			extra, _ := json.Marshal([]string{GetCORSOriginForConfig(corsConfig), corsOriginOverrideTemplate(corsConfig)})
+			baseFingerprint += string(extra)
+		}
 	}
 
 	for gateway, gatewayRoutes := range gatewayGroups {

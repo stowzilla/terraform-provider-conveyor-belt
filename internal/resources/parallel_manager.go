@@ -1359,7 +1359,8 @@ func (pm *ParallelManager) buildEnvVars(lambdaName string, routes []utils.Route,
 
 	// Add CORS origin
 	if len(pm.config.FrontendUrls) > 0 {
-		envVars["FRONTEND_URL"] = pm.config.FrontendUrls[0]
+		// First literal URL: a wildcard pattern is not a usable base URL.
+		envVars["FRONTEND_URL"] = GetCORSOriginForConfig(pm.config)
 		envVars["CORS_ALLOWED_ORIGINS"] = strings.Join(pm.config.FrontendUrls, ",")
 	}
 
