@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -239,38 +240,110 @@ func missingIamPolicyArns(desired, attached []string) []string {
 	return missing
 }
 
-// GetCORSOriginForConfig returns the static CORS origin for DispatcherConfig.
-// With several frontend_urls this is the first one — the fallback when a
-// request's Origin is not in the list. Never "*": the OPTIONS mock and gateway
+// GetCORSOriginForConfig returns the static CORS origin for DispatcherConfig:
+// the first frontend URL that is not a wildcard pattern. It is the fallback
+// when a request's Origin matches nothing in the list, so it must be a real
+// origin; browsers reject a pattern like "https://*.example.com" in
+// Access-Control-Allow-Origin. Never "*": the OPTIONS mock and gateway
 // responses pick the matching origin per request (see corsOriginOverrideTemplate
 // and corsGatewayResponseOrigin).
 func GetCORSOriginForConfig(config *DispatcherConfig) string {
 	if len(config.FrontendUrls) == 0 {
 		return "http://localhost:3000" // Default for development
 	}
+	for _, u := range config.FrontendUrls {
+		if !isWildcardOrigin(u) {
+			return u
+		}
+	}
+	// Only patterns configured. Nothing better to fall back to; the template
+	// still echoes any Origin that matches one of them.
 	return config.FrontendUrls[0]
 }
 
+// isWildcardOrigin reports whether a frontend URL is a pattern such as
+// "https://*.example.com" rather than a literal origin.
+func isWildcardOrigin(u string) bool {
+	return strings.Contains(u, "*")
+}
+
+// corsOriginPattern converts a wildcard frontend URL into an anchored Java
+// regex for VTL's String.matches. Each "*" matches one or more DNS labels, so
+// "https://*.example.com" matches https://a.example.com and
+// https://a.b.example.com but not https://example.com or https://evilexample.com.
+func corsOriginPattern(u string) string {
+	parts := strings.Split(u, "*")
+	for i, part := range parts {
+		parts[i] = regexp.QuoteMeta(part)
+	}
+	return "^" + strings.Join(parts, `[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*`) + "$"
+}
+
+// hasWildcardOrigin reports whether any frontend URL is a wildcard pattern.
+func hasWildcardOrigin(config *DispatcherConfig) bool {
+	for _, u := range config.FrontendUrls {
+		if isWildcardOrigin(u) {
+			return true
+		}
+	}
+	return false
+}
+
+// needsCorsOriginTemplate reports whether the OPTIONS mock needs a VTL
+// template to choose Access-Control-Allow-Origin per request: true with more
+// than one frontend URL, or with any wildcard pattern.
+func needsCorsOriginTemplate(config *DispatcherConfig) bool {
+	return len(config.FrontendUrls) > 1 || hasWildcardOrigin(config)
+}
+
 // corsOriginOverrideTemplate returns the VTL mapping template for a mock
-// OPTIONS integration response. With more than one frontend URL it echoes the
-// request's Origin header when it is in frontend_urls (via
-// $context.responseOverride), otherwise the static first origin stands. With a
-// single URL the static header is already exact and the template is just "{}".
+// OPTIONS integration response. When needed (several frontend URLs, or a
+// wildcard pattern) it echoes the request's Origin header if it equals a
+// literal frontend URL or matches a wildcard pattern (via
+// $context.responseOverride); otherwise the static fallback origin stands.
+// With a single literal URL the static header is already exact and the
+// template is just "{}".
 func corsOriginOverrideTemplate(config *DispatcherConfig) string {
-	if len(config.FrontendUrls) <= 1 {
+	if !needsCorsOriginTemplate(config) {
 		return "{}"
 	}
+	var literals, patterns []string
+	for _, u := range config.FrontendUrls {
+		u = strings.ReplaceAll(u, "'", "")
+		if isWildcardOrigin(u) {
+			patterns = append(patterns, corsOriginPattern(u))
+		} else {
+			literals = append(literals, u)
+		}
+	}
+
+	conditions := []string{}
+	if len(literals) > 0 {
+		conditions = append(conditions, "$allowed.contains($origin)")
+	}
+	for _, p := range patterns {
+		conditions = append(conditions, "$origin.matches('"+p+"')")
+	}
+
 	var b strings.Builder
 	b.WriteString("#set($origin = $input.params().header.get('Origin'))\n")
-	b.WriteString("#set($allowed = [")
-	for i, u := range config.FrontendUrls {
-		if i > 0 {
-			b.WriteString(", ")
+	if len(literals) > 0 {
+		b.WriteString("#set($allowed = [")
+		for i, u := range literals {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			b.WriteString("'" + u + "'")
 		}
-		b.WriteString("'" + strings.ReplaceAll(u, "'", "") + "'")
+		b.WriteString("])\n")
 	}
-	b.WriteString("])\n")
-	b.WriteString("#if($origin && $allowed.contains($origin))\n")
+	// A single condition stays unparenthesized so literal-only configs render
+	// the exact template they had before wildcard support.
+	condition := strings.Join(conditions, " || ")
+	if len(conditions) > 1 {
+		condition = "(" + condition + ")"
+	}
+	b.WriteString("#if($origin && " + condition + ")\n")
 	b.WriteString("#set($context.responseOverride.header.Access-Control-Allow-Origin = $origin)\n")
 	b.WriteString("#end\n{}")
 	return b.String()
@@ -283,7 +356,7 @@ func corsOriginOverrideTemplate(config *DispatcherConfig) string {
 // functionally what "*" gave before (these responses never carry
 // Access-Control-Allow-Credentials) but without advertising a wildcard.
 func corsGatewayResponseOrigin(config *DispatcherConfig) string {
-	if len(config.FrontendUrls) > 1 {
+	if needsCorsOriginTemplate(config) {
 		return "method.request.header.Origin"
 	}
 	return "'" + GetCORSOriginForConfig(config) + "'"
@@ -1113,6 +1186,16 @@ func calculateAllGatewayHashes(routes []utils.Route, inputs gatewayHashInputs) (
 		sort.Strings(sorted)
 		fp, _ := json.Marshal(sorted)
 		baseFingerprint = string(fp)
+
+		// With a wildcard origin, the OPTIONS template and the fallback origin
+		// are derived by the provider, so hash them too: a provider upgrade
+		// that changes either, or a reorder that changes the fallback, then
+		// redeploys the gateway. Literal-only configs hash exactly as before.
+		corsConfig := &DispatcherConfig{FrontendUrls: inputs.FrontendUrls}
+		if hasWildcardOrigin(corsConfig) {
+			extra, _ := json.Marshal([]string{GetCORSOriginForConfig(corsConfig), corsOriginOverrideTemplate(corsConfig)})
+			baseFingerprint += string(extra)
+		}
 	}
 
 	for gateway, gatewayRoutes := range gatewayGroups {
