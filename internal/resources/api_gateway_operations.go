@@ -627,10 +627,15 @@ func (ops *ApiGatewayOperations) RepairCorsHeaders(ctx context.Context, apiId st
 			continue
 		}
 
-		// Check if Allow-Headers is current
+		// Skip when Allow-Headers, the static Allow-Origin and the origin
+		// template are all current.
 		if integResp.ResponseParameters != nil {
 			currentHeaders := integResp.ResponseParameters["method.response.header.Access-Control-Allow-Headers"]
-			if currentHeaders == expectedHeaders {
+			currentOrigin := integResp.ResponseParameters["method.response.header.Access-Control-Allow-Origin"]
+			currentTemplate := integResp.ResponseTemplates["application/json"]
+			if currentHeaders == expectedHeaders &&
+				currentOrigin == "'"+GetCORSOriginForConfig(config)+"'" &&
+				currentTemplate == corsOriginOverrideTemplate(config) {
 				continue // Already up to date
 			}
 		}

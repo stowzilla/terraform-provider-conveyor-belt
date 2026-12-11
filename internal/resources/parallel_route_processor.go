@@ -1237,6 +1237,15 @@ func (p *ParallelRouteProcessor) createCorsOptionsMethod(ctx context.Context, ap
 					needsUpdate = true
 				}
 
+				// Check the origin template (echoes listed / wildcard-matching origins)
+				expectedTemplate := corsOriginOverrideTemplate(p.config)
+				if integResp.ResponseTemplates["application/json"] != expectedTemplate {
+					utils.Info(ctx, "OPTIONS CORS origin template outdated - updating", map[string]interface{}{
+						"resource_id": resourceId,
+					})
+					needsUpdate = true
+				}
+
 				if needsUpdate {
 					return p.ensureCorsResponses(ctx, apiId, resourceId, routes, path)
 				}
@@ -1329,7 +1338,7 @@ func (p *ParallelRouteProcessor) ensureCorsResponses(ctx context.Context, apiId,
 			"method.response.header.Access-Control-Max-Age":       "'86400'",
 		},
 		ResponseTemplates: map[string]string{
-			"application/json": `{}`,
+			"application/json": corsOriginOverrideTemplate(p.config),
 		},
 	}
 
